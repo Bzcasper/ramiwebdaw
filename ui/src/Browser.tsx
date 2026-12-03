@@ -1337,7 +1337,10 @@ export default function Browser(props: {
       <input
         class="browser-search"
         data-testid="browser-search"
-        type="text"
+        // Chrome ignores autocomplete="off" on text fields and fills in the
+        // user's email; it never autofills a search field.
+        type="search"
+        autocomplete="off"
         placeholder="Search instruments, plugins, samples…"
         title="Fuzzy-filter instruments, VST plugins, the starter kit, and your folders — by name, vibe, or both."
         onInput={(e) => onSearchInput(e.currentTarget.value)}

@@ -4151,6 +4151,7 @@ button[aria-pressed="true"] {
 
 
 .browser-search {
+  appearance: none;
   background: var(--bg-0);
   border: 1px solid var(--border);
   border-radius: var(--radius-2);
