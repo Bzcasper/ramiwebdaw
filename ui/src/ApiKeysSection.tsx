@@ -75,8 +75,13 @@ export default function ApiKeysSection(props: {
               </span>
             </span>
             <span class="settings-row">
+              {/* Not type="password": Chrome then takes the page for a login
+                  and autofills the user's email into other boxes (search). */}
               <input
-                type="password"
+                type="text"
+                class="secret-input"
+                autocomplete="off"
+                spellcheck={false}
                 data-testid={`api-key-${p.id}`}
                 aria-label={`${p.label} API key`}
                 placeholder={saved()[p.id] === true ? "Paste a new key to replace it" : "Paste API key"}
