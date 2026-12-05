@@ -20,11 +20,11 @@ Before marking anything out of scope, `grep -rn` the ids and names you change ac
 - Header: agent, branch `<agent>/<topic>` and its base, folder `../ramiwebdaw-<agent>-<topic>`, `Status: open`. No size or time estimate: agents work much faster than human wall-clock habits suggest (Rami, 2026-11-29).
 - **Why** (one or two lines, the user-facing reason).
 - **What to build**: exact files, functions, values. Say what to verify rather than assume.
-- **Done when**: the tests that prove it (unit + a first-time-user Playwright story for UI) and `scripts/check.sh` passes.
+- **Done when**: the tests that prove it (unit + a first-time-user Playwright story for UI) and they pass (the full `scripts/check.sh` runs later, before the push).
 - **Out of scope**: what not to touch (always: real-LLM evals).
 
 Keep it one screen. One task per brief. A big task is fine: split it into ordered phases, each committed with its tests and noted in the handoff.
-Commit it on `main` (run `scripts/check.sh` first, as always). Then give Rami the one line to paste to the agent:
+Commit it on `main` (no check needed for a brief). Then give Rami the one line to paste to the agent:
 
 > Read `AGENTS.md`, then do the task in `docs/tasks/<agent>-<topic>.md`.
 
@@ -37,5 +37,5 @@ Small fixes: make them on the branch. Bigger ones: list them for Rami to pass ba
 
 ## 4. Close
 After Rami's OK: merge into `main`, set the brief's `Status: merged`, `git worktree remove ../ramiwebdaw-<agent>-<topic>`
-(check `git status` there first; only ignored files like `node_modules` may be lost), and delete its `target/` if it survives.
+(check `git status` there first; only ignored files like `node_modules` may be lost), delete its `target/` if it survives, `git branch -d` it, and clear old `/tmp/rdaw-*` dirs (see `AGENTS.md` "Clean up").
 Push to GitHub only on Rami's OK.

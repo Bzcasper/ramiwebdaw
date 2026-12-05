@@ -26,14 +26,23 @@ Set its `Status:` line to `review` in your handoff commit.
    ```
    Example: `git worktree add ../ramiwebdaw-gemini-drum-fills -b gemini/drum-fills vst3`. Work only in that folder.
 2. **Work in the main clone and its worktrees** (`AGENTS.local.md` says where it is). Other checkouts (for example a Windows one) are for building and testing only. Commits made there never reach the reviewer.
-3. **`scripts/check.sh --fast` must pass before every commit** (everything but Playwright). Run any Playwright spec you added or touched on its own (`cd ui && npx playwright test e2e/<file>`). The full `scripts/check.sh` runs once a day and before every merge (Rami, 2026-11-29). No skipping, no `--no-verify`, no deleting or weakening tests to make it pass. **Exception:** don't run `scripts/check.sh` when the changes don't involve source code and only touch assets or markdown/HTML repo files.
+3. **Checks run before a push, not before every commit** (Rami, 2026-12-05: fast iteration is worth the risk). Commit freely; no `scripts/check.sh` needed per commit or per task. While working, run only the tests for what you changed, if you want quick feedback. The full `scripts/check.sh` (plus any Playwright spec added or touched) runs once, before anything is pushed to GitHub. Never `--no-verify`, never delete or weaken tests to make them pass.
 4. **Commit your work.** The reviewer only sees git. Uncommitted work does not exist.
 5. **Never** merge, push, force-push, rebase shared branches, or rewrite history. Never edit `CLAUDE.md`, `AGENTS.md` or `GEMINI.md`. Suggest rule changes to Rami instead.
 6. **Never run real-LLM evals (`evals/`)** without Rami's explicit OK. They cost real money.
 7. **Leave a handoff note** as your last commit: `docs/handoffs/<agent>-<topic>.md` with
    - what you changed and why,
-   - how you tested it (paste the `scripts/check.sh` result line),
+   - how you tested it (what you ran, or "not tested"),
    - what you did NOT do or check, and any known risk.
 
 ## When you are done
-Tell Rami: "Ready for review: branch `<agent>/<topic>`". Claude reviews it, runs `scripts/check.sh` itself, and merges it or sends back a fix list.
+Tell Rami: "Ready for review: branch `<agent>/<topic>`". Claude reviews it and merges it into the local `main` or sends back a fix list. The full check runs later, before the push.
+
+## Clean up after a feature or a merge
+The WSL disk lives on Rami's C: drive, which fills up. After each merge (reviewer) or finished feature (you):
+- Remove the worktree: check `git status` there first, then `git worktree remove ../ramiwebdaw-<agent>-<topic>`, delete its `target/` if it survives, and `git branch -d <agent>/<topic>` once merged.
+- Clear old app and test temp dirs (they reached 42 GB, 72k dirs, by 2026-12-05). Only when no app is running:
+  ```
+  pgrep -f rdaw-headless || find /tmp -maxdepth 1 -name 'rdaw-*' -user "$USER" -mmin +60 -exec rm -rf {} +
+  ```
+- If the main clone's `target/` passes 30 GB (`du -sh target`), run `cargo clean` (costs one full rebuild).
