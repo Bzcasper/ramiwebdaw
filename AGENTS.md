@@ -43,6 +43,6 @@ The WSL disk lives on Rami's C: drive, which fills up. After each merge (reviewe
 - Remove the worktree: check `git status` there first, then `git worktree remove ../ramiwebdaw-<agent>-<topic>`, delete its `target/` if it survives, and `git branch -d <agent>/<topic>` once merged.
 - Clear old app and test temp dirs (they reached 42 GB, 72k dirs, by 2026-12-05). Only when no app is running:
   ```
-  pgrep -f rdaw-headless || find /tmp -maxdepth 1 -name 'rdaw-*' -user "$USER" -mmin +60 -exec rm -rf {} +
+  pgrep -x rdaw-headless || find /tmp -maxdepth 1 -name 'rdaw-*' -user "$USER" -mmin +60 -exec rm -rf {} +
   ```
 - If the main clone's `target/` passes 30 GB (`du -sh target`), run `cargo clean` (costs one full rebuild).
