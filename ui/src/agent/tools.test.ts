@@ -390,6 +390,26 @@ describe("listen", () => {
   });
 });
 
+describe("music review tools (in-app agent)", () => {
+  it("reads music as queries (no edit) and corrects as an agent command", async () => {
+    const t = new StubTransport();
+    const tools = buildTools(realToolsJson, t);
+    t.queryReply = { summary: "F minor, 4/4, 120 BPM from bar spacing" };
+    const read = await callTool(tools, "get_musical_context", { clip: "c1" });
+    expect(read).toEqual(t.queryReply);
+    await callTool(tools, "compare_music", { clip: "c1", range: { start_sec: 0, end_sec: 2 } });
+    expect(t.queries.map((q) => q.query)).toEqual(["get_musical_context", "compare_music"]);
+    expect(t.dispatched).toEqual([]);
+    await callTool(tools, "correct_music", { analysis: "ma-1", op: "lock", item: "pc1" });
+    expect(t.dispatched).toEqual([
+      {
+        cmd: { cmd: "correct_music", args: { analysis: "ma-1", op: "lock", item: "pc1" } },
+        origin: "agent",
+      },
+    ]);
+  });
+});
+
 describe("modelToolDefs (what the model is sent)", () => {
   const slim = modelToolDefs(realToolsJson);
   const refsIn = (v: unknown, out: string[] = []): string[] => {

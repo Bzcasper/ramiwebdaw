@@ -12,6 +12,7 @@ pub mod gm;
 pub mod media;
 mod midi_file;
 pub mod model;
+pub mod music_review;
 pub mod params;
 pub mod phrase;
 pub mod soundfont;

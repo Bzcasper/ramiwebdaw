@@ -148,6 +148,12 @@ pub struct Project {
     /// `start`. Sections may overlap — they are labels, not regions
     /// that own clips.
     pub sections: Vec<Section>,
+    /// Music review corrections (relabelled, split, merged or locked
+    /// chords and sections), keyed by the recording's SHA-256. They
+    /// override the predictions they cover; sorted by recording, kind,
+    /// start.
+    #[serde(default)]
+    pub music_corrections: Vec<MusicCorrection>,
     /// The project's energy curve: breakpoints sorted by `tick`, values
     /// in 0..=1 (0 = sparse, 1 = everything playing). Read with
     /// [`energy_at`]/[`mean_energy`] — piecewise-linear between points,
@@ -189,6 +195,7 @@ impl Default for Project {
             tempo_bpm: DEFAULT_TEMPO,
             key: KeySignature::default(),
             sections: Vec::new(),
+            music_corrections: Vec::new(),
             energy: Vec::new(),
             tracks: Vec::new(),
             patterns: BTreeMap::new(),
@@ -333,6 +340,36 @@ pub struct Section {
     /// Tick after the last section tick (exclusive), always > `start`.
     pub end: u64,
 }
+
+/// A person's correction to a music-review prediction: a span of the
+/// recording (microseconds from its first sample) with the label the
+/// person chose. Overrides the predictions it covers; a rerun never
+/// replaces it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct MusicCorrection {
+    /// Stable id.
+    pub id: String,
+    /// SHA-256 (lowercase hex) of the recording.
+    pub recording: String,
+    /// `"chord"` or `"section"`.
+    pub kind: String,
+    /// First microsecond (inclusive).
+    pub start_us: u64,
+    /// End microsecond (exclusive), > `start_us`.
+    pub end_us: u64,
+    /// The chosen label: a chord (`"Ab"`, `"G#:maj6"`, `"N"`) or a
+    /// section name.
+    pub label: String,
+    /// What the analysis predicted for this span when it was corrected.
+    pub predicted: String,
+    /// Locked: kept as is, also by edits, until unlocked.
+    pub locked: bool,
+}
+
+/// Upper bounds a materialized correction obeys.
+pub const MUSIC_CORRECTIONS_MAX: usize = 5_000;
+/// Longest correction label, characters.
+pub const MUSIC_LABEL_MAX_CHARS: usize = 32;
 
 /// One breakpoint of the project's energy curve (see
 /// [`Project::energy`]): the value at `tick`, linear to the next point.

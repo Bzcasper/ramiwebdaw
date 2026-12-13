@@ -8,7 +8,7 @@
 
 /** What to pick: audio files (`wav`/`mp3`, multi), one folder, or one
  * `.taste` profile file. */
-export type PickKind = "audio" | "folder" | "taste";
+export type PickKind = "audio" | "folder" | "taste" | "analysis" | "file";
 
 const TASTE_FILTER = { name: "Taste profile", extensions: ["taste"] };
 
@@ -35,6 +35,10 @@ export async function pickPaths(
         })
       : kind === "taste"
         ? await open({ filters: [TASTE_FILTER] })
+        : kind === "analysis"
+          ? await open({ filters: [{ name: "Saved analysis", extensions: ["json"] }] })
+          : kind === "file"
+            ? await open({})
         : await open({ directory: true });
   if (picked === null) return [];
   return Array.isArray(picked) ? picked : [picked];

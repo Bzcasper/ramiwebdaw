@@ -184,6 +184,8 @@ export interface ProjectContext {
     patterns?: Record<string, ContextPattern>;
     slots?: Record<string, ContextSlot>;
     sections?: ContextSection[];
+    /** Music review corrections (read by the dock to refresh). */
+    music_corrections?: unknown[];
     energy?: ContextEnergyPoint[];
     audio?: Record<string, ContextAudioFile>;
     loop_region?: { start: number; end: number } | null;

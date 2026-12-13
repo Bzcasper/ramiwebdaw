@@ -3305,6 +3305,169 @@ pub enum Command {
         key_snap: Option<bool>,
     },
 
+    /// Music review: open a saved melody analysis for an audio clip. User only.
+    ///
+    /// The file comes from the user's picker in the Music review dock;
+    /// an agent call is refused (ask the user to click Music review →
+    /// Open saved analysis instead). `path`: the saved `normalized.json` the user picked. `clip`:
+    /// the audio clip id it belongs to. The file's recording digest
+    /// (SHA-256) must match the bytes of the clip's active take, and
+    /// its region must fit inside that recording — another recording
+    /// is refused. Nothing is written to the project: no undo step, no
+    /// track, no dirty flag. Returns `{"analysis_id","provider":"saved",
+    /// "range_sec":[start,end],"vocal_notes","instrumental_notes",
+    /// "chords","beats","bars","key","meter","bpm","notes":[[start_sec,
+    /// end_sec,pitch,lane]…]}` (`lane` 0 vocal, 1 instrumental; times
+    /// are seconds into the recording). Served by the host.
+    ///
+    /// Example: `{"cmd":"open_music_analysis","args":{"path":"/a/normalized.json","clip":"c7"}}`
+    OpenMusicAnalysis {
+        /// User-picked file.
+        path: String,
+        /// Audio clip id.
+        clip: String,
+    },
+
+    /// Music review: hear an opened analysis against its clip.
+    ///
+    /// VIEW command like `preview_moment`: the engine plays a synthetic GM
+    /// piano track with the predicted vocal melody under the clip; the
+    /// project doc is never written, nothing is undoable, and it is
+    /// safe while playing (no restart). The preview follows the clip
+    /// when it moves.
+    ///
+    /// `analysis`: an `analysis_id` from `open_music_analysis`, or
+    /// `null` to stop the preview (prior monitoring comes back).
+    /// `clip`: the audio clip id. `mode`: `"original"` (recording
+    /// only), `"melody"` (prediction only — the clip is silenced in the
+    /// preview, not muted in the project) or `"both"` (default).
+    /// Returns `{"previewing":<analysis id>|null,"mode","notes":<placed
+    /// count>}`.
+    ///
+    /// Example: `{"cmd":"preview_music_analysis","args":{"analysis":"ma-1","clip":"c7"}}`
+    PreviewMusicAnalysis {
+        /// Analysis id; null stops.
+        #[serde(default)]
+        analysis: Option<String>,
+        /// Audio clip id.
+        #[serde(default)]
+        clip: Option<String>,
+        /// original, melody or both (default).
+        #[serde(default)]
+        mode: Option<String>,
+    },
+
+    /// Music review: correct an opened analysis' chords and sections.
+    /// Saved in the project; a rerun never replaces a correction.
+    ///
+    /// `op`: `view` (read only), `relabel` (+`label`: chord like `"Db"`,
+    /// `"C#:maj6"`, `"N"`, or a section name), `split` (+`at_sec`),
+    /// `merge` (with the next item), `move` (+`start_sec`/`end_sec`),
+    /// `lock`, `unlock`, `revert` (back to the prediction), `keep`
+    /// (dismiss a rerun proposal). `item`: an id from `review` in the
+    /// reply of `open_music_analysis` or of this command. Times are
+    /// recording seconds. One undo step. Locked items refuse edits.
+    ///
+    /// Example: `{"cmd":"correct_music","args":{"analysis":"m1","op":"relabel","item":"pc2","label":"Db"}}`
+    CorrectMusic {
+        /// Opened analysis id.
+        analysis: String,
+        /// view, relabel, split, merge, move, lock, unlock, revert or keep.
+        op: String,
+        /// Item id (all ops but view).
+        #[serde(default)]
+        item: Option<String>,
+        /// New label (relabel).
+        #[serde(default)]
+        label: Option<String>,
+        /// Split point, recording seconds.
+        #[serde(default)]
+        at_sec: Option<f64>,
+        /// New start, recording seconds (move).
+        #[serde(default)]
+        start_sec: Option<f64>,
+        /// New end, recording seconds (move).
+        #[serde(default)]
+        end_sec: Option<f64>,
+    },
+
+    /// Music review: land an opened analysis as editable notes or sections.
+    ///
+    /// `analysis`/`clip`: as for `preview_music_analysis`. `lane`:
+    /// `"vocal"` (default), `"instrumental"`, `"chords"` (generated
+    /// block chords, not extracted instruments) — these need `track`, a
+    /// melodic track — or `"sections"` (ruler sections, no track). `range`: optional
+    /// `{start_sec,end_sec}` in recording seconds; default the analysis
+    /// region inside the clip, at most 64 bars. Timing is kept exactly
+    /// (no quantize, no key snap), repeated attacks stay separate,
+    /// velocity is the synthetic default. ONE undo step; the audio and
+    /// tempo are untouched. Returns `{"pattern_id","notes"}`.
+    ///
+    /// Example: `{"cmd":"apply_music_analysis","args":{"track":"t3","analysis":"ma-1","clip":"c7"}}`
+    ApplyMusicAnalysis {
+        /// Melodic track id (note lanes).
+        #[serde(default)]
+        track: Option<String>,
+        /// Analysis id.
+        analysis: String,
+        /// Audio clip id.
+        clip: String,
+        /// vocal (default), instrumental, chords or sections.
+        #[serde(default)]
+        lane: Option<String>,
+        /// Recording seconds.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        range: Option<SecRange>,
+    },
+
+    /// Music review: analyse a range of an audio clip's recording locally.
+    ///
+    /// Starts ONE local worker (the reviewed environment the user set
+    /// with `set_music_worker`); returns `{"job_id"}` at once — poll
+    /// `job_status`, stop with `cancel_job`. A repeat of the same
+    /// range answers from the local cache at once with the analysis
+    /// (`"cached":true`); `run_again` bypasses it. `range`: recording
+    /// seconds, default the clip's visible part, at most 300 s.
+    ///
+    /// Example: `{"cmd":"analyze_music","args":{"clip":"c7","range":{"start_sec":30,"end_sec":105}}}`
+    AnalyzeMusic {
+        /// Audio clip id.
+        clip: String,
+        /// Recording seconds.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        range: Option<SecRange>,
+        /// Skip the cache.
+        #[serde(default)]
+        run_again: Option<bool>,
+    },
+
+    /// Music review: set up or check the local analysis worker.
+    ///
+    /// No args: report `{"ready","missing":[…],"provider"}`. Setting
+    /// paths is user only (an agent is refused): `python` (the reviewed
+    /// environment's executable), `sheet`/`mert` (model folders),
+    /// `manifest` (trusted.json); `simulate`: true runs a simulated
+    /// provider whose results are labelled "simulated".
+    ///
+    /// Example: `{"cmd":"set_music_worker","args":{}}`
+    SetMusicWorker {
+        /// Python executable.
+        #[serde(default)]
+        python: Option<String>,
+        /// Model folder.
+        #[serde(default)]
+        sheet: Option<String>,
+        /// Model folder.
+        #[serde(default)]
+        mert: Option<String>,
+        /// trusted.json.
+        #[serde(default)]
+        manifest: Option<String>,
+        /// Simulated provider.
+        #[serde(default)]
+        simulate: Option<bool>,
+    },
+
     /// Turn a beatboxed take into a drum pattern: a local onset
     /// detector + classifier labels each hit kick, snare or hat, the
     /// hits map onto the kit's pads and quantize to 16th steps,
@@ -3786,6 +3949,12 @@ impl Command {
             Command::CancelJob { .. } => "cancel_job",
             Command::HumToNotes { .. } => "hum_to_notes",
             Command::TranscribeAudio { .. } => "transcribe_audio",
+            Command::OpenMusicAnalysis { .. } => "open_music_analysis",
+            Command::PreviewMusicAnalysis { .. } => "preview_music_analysis",
+            Command::ApplyMusicAnalysis { .. } => "apply_music_analysis",
+            Command::CorrectMusic { .. } => "correct_music",
+            Command::AnalyzeMusic { .. } => "analyze_music",
+            Command::SetMusicWorker { .. } => "set_music_worker",
             Command::BeatboxToPattern { .. } => "beatbox_to_pattern",
             Command::PreviewSample { .. } => "preview_sample",
             Command::AuditionNote { .. } => "audition_note",
@@ -5050,6 +5219,43 @@ pub enum Query {
         job_id: String,
     },
 
+    /// Music review: what an audio clip's opened analysis says. Read only.
+    ///
+    /// Never runs a model, never edits. Compact summary first (key,
+    /// tempo, meter, counts, source), then predicted vs accepted
+    /// (corrected) chords and sections and one page of notes in the
+    /// range, with project ticks; `bars` lists the downbeats in the
+    /// range (use them for "the first two bars"). Times: recording seconds.
+    /// `lane`: notes lane, `"vocal"` (default) or `"instrumental"`.
+    /// `cursor`: from `next_cursor`; 100 notes per page.
+    ///
+    /// Example: `{"query":"get_musical_context","args":{"clip":"c1","range":{"start_sec":30,"end_sec":35}}}`
+    GetMusicalContext {
+        /// Audio clip id with an opened analysis.
+        clip: String,
+        /// Recording seconds (default: the whole analysis).
+        #[serde(default)]
+        range: Option<SecRange>,
+        /// vocal or instrumental.
+        #[serde(default)]
+        lane: Option<String>,
+        /// Note page cursor.
+        #[serde(default)]
+        cursor: Option<u32>,
+    },
+
+    /// Music review: where the person's corrections differ from the
+    /// prediction (chords and sections), with lock status. Read only.
+    ///
+    /// Example: `{"query":"compare_music","args":{"clip":"c1","range":{"start_sec":30.5,"end_sec":35.5}}}`
+    CompareMusic {
+        /// Audio clip id with an opened analysis.
+        clip: String,
+        /// Recording seconds (default: the whole analysis).
+        #[serde(default)]
+        range: Option<SecRange>,
+    },
+
     /// Who is in the multiplayer session right now, plus each peer's
     /// live presence and what the remote peers just edited.
     ///
@@ -5159,6 +5365,8 @@ impl Query {
             Query::ViewSpectrogram { .. } => "view_spectrogram",
             Query::MlStatus {} => "ml_status",
             Query::JobStatus { .. } => "job_status",
+            Query::GetMusicalContext { .. } => "get_musical_context",
+            Query::CompareMusic { .. } => "compare_music",
             Query::ListPeers {} => "list_peers",
             Query::GetMcpServer {} => "get_mcp_server",
             Query::DescribeTool { .. } => "describe_tool",
@@ -5799,6 +6007,61 @@ mod tests {
                 "transcribe_audio",
             ),
             (
+                Command::OpenMusicAnalysis {
+                    path: String::new(),
+                    clip: String::new(),
+                },
+                "open_music_analysis",
+            ),
+            (
+                Command::PreviewMusicAnalysis {
+                    analysis: None,
+                    clip: None,
+                    mode: None,
+                },
+                "preview_music_analysis",
+            ),
+            (
+                Command::ApplyMusicAnalysis {
+                    track: None,
+                    analysis: String::new(),
+                    clip: String::new(),
+                    lane: None,
+                    range: None,
+                },
+                "apply_music_analysis",
+            ),
+            (
+                Command::CorrectMusic {
+                    analysis: String::new(),
+                    op: String::new(),
+                    item: None,
+                    label: None,
+                    at_sec: None,
+                    start_sec: None,
+                    end_sec: None,
+                },
+                "correct_music",
+            ),
+            (
+                Command::AnalyzeMusic {
+                    clip: String::new(),
+                    range: None,
+                    run_again: None,
+                },
+                "analyze_music",
+            ),
+            (
+                Command::SetMusicWorker {
+                    python: None,
+                    sheet: None,
+                    mert: None,
+                    manifest: None,
+                    simulate: None,
+                },
+                "set_music_worker",
+            ),
+            (
                 Command::BeatboxToPattern {
                     track: String::new(),
                     audio: None,
@@ -6179,6 +6442,43 @@ mod tests {
                 min_key: None,
                 max_key: None,
                 key_snap: None,
+            },
+            Command::OpenMusicAnalysis {
+                path: String::new(),
+                clip: String::new(),
+            },
+            Command::PreviewMusicAnalysis {
+                analysis: None,
+                clip: None,
+                mode: None,
+            },
+            Command::ApplyMusicAnalysis {
+                track: None,
+                analysis: String::new(),
+                clip: String::new(),
+                lane: None,
+                range: None,
+            },
+            Command::CorrectMusic {
+                analysis: String::new(),
+                op: String::new(),
+                item: None,
+                label: None,
+                at_sec: None,
+                start_sec: None,
+                end_sec: None,
+            },
+            Command::AnalyzeMusic {
+                clip: String::new(),
+                range: None,
+                run_again: None,
+            },
+            Command::SetMusicWorker {
+                python: None,
+                sheet: None,
+                mert: None,
+                manifest: None,
+                simulate: None,
             },
             Command::BeatboxToPattern {
                 track: String::new(),

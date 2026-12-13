@@ -28,6 +28,8 @@ rdaw-net = { version = "0.1.0", path = "../net", optional = true }
 # Content-addressed blob paths (`<media_dir>/<hex>`) + the
 # missing-blob scan.
 blake3 = "1"
+# Music review: a saved analysis names its recording by SHA-256.
+sha2 = "0.10"
 # WAV read/write: export_mix's PCM output and split_stems' 32-bit
 # float stem files — pure Rust, no toolchain requirements.
 hound = "3.5"

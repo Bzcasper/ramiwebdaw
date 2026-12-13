@@ -67,6 +67,7 @@ import type { ProjectContext } from "./store";
 import { TICKS_PER_BAR, TICKS_PER_BEAT, TICKS_PER_STEP } from "./position";
 import { BatchImportError, dropAudioFiles } from "./audioDrop";
 import { pickPaths } from "./pickPath";
+import MusicReview from "./MusicReview";
 import {
   ChevronDown,
   ChevronUp,
@@ -1626,6 +1627,8 @@ export default function Playlist(props: {
   // on it — the new pattern clip sits right under the audio. A failed
   // transcription removes the track again; errors dock in the stems row.
   const [transcribing, setTranscribing] = createSignal(false);
+  /** The audio clip the Music review dock row is bound to. */
+  const [reviewClip, setReviewClip] = createSignal<string | null>(null);
   const [transcribeNote, setTranscribeNote] = createSignal<string | null>(null);
   const transcribeClip = async (clip: ClipView) => {
     if (readOnly() || transcribing() || clip.audio === undefined) return;
@@ -4561,6 +4564,18 @@ export default function Playlist(props: {
                   </button>
                   <button
                     type="button"
+                    data-testid="clip-music-review"
+                    disabled={clip().audio === undefined}
+                    aria-pressed={reviewClip() === clip().id}
+                    title="Music review (experiment): open a saved melody analysis of this recording and hear its predicted vocal line against it. Changes nothing in the project."
+                    onClick={() =>
+                      setReviewClip(reviewClip() === clip().id ? null : clip().id)
+                    }
+                  >
+                    Music review
+                  </button>
+                  <button
+                    type="button"
                     data-testid="clip-resynth"
                     disabled={
                       clip().audio === undefined ||
@@ -4660,6 +4675,27 @@ export default function Playlist(props: {
               )}
             </Show>
           </span>
+        </Show>
+        <Show when={reviewClip()} keyed>
+          {(id) => (
+            <MusicReview
+              transport={props.transport}
+              clipId={id}
+              srcOffsetSec={() =>
+                allClips().find((c) => c.id === id)?.srcOffsetSec ?? 0
+              }
+              clipStartTick={() => allClips().find((c) => c.id === id)?.start ?? 0}
+              corrections={() => props.context()?.project.music_corrections}
+              clipWindowSec={() => {
+                const c = allClips().find((x) => x.id === id);
+                const off = c?.srcOffsetSec ?? 0;
+                return [off, off + ((c?.len ?? 0) * 60) / (PPQ * tempo())];
+              }}
+              tempo={tempo}
+              readOnly={readOnly}
+              onClose={() => setReviewClip(null)}
+            />
+          )}
         </Show>
         <Show when={stemRow() !== null}>
           <span class="pl-stems" data-testid="stem-split-row">

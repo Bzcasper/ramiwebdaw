@@ -40,6 +40,7 @@ pub mod mcp;
 pub(crate) mod mcp_http;
 #[cfg(feature = "ml")]
 pub(crate) mod ml;
+pub mod music_worker;
 #[cfg(feature = "net")]
 pub(crate) mod net;
 // Without `ml`, rdaw-ml (and its ring/ureq/ort C builds) is not a

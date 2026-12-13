@@ -11,6 +11,7 @@
 //! whose message names the tool, the bad or missing field (from serde), and
 //! the tool's `Example:` line, so an LLM can fix the call without guessing.
 
+use rdaw_core::music_review::MusicCorrection;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -18,13 +19,16 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crate::music_worker::{self, MusicJob, Region};
 use rdaw_analysis::{spectrogram_png, SpectrogramOpts, XAxis};
+use rdaw_core::music_review::{self, Lane, MusicAnalysis, PreviewMode};
 use rdaw_core::{
     analyze_features, compare_features, effect_params, media, spectrogram_json, AnalyzeOpts,
     AudioDeviceInfo, AuditionTarget, CaptureSource, Clip, Command, Core, CoreError, DispatchOk,
     EffectKind, Instrument, Origin, PreviewParamTarget, PreviewSource, Project, Query, SamplerMode,
     SecRange, TickRange, TrackKind, TransportState, BAR_TICKS, DEFAULT_VELOCITY, PPQ,
 };
+use rdaw_core::{HumNote, TranscribeOpts, PATTERN_LEN_MAX};
 use rdaw_engine::{
     audition, audition_instrument, channel, compile_with_audio, decode_mono, kit_sample,
     synth_field, wav_file, AudioBuffers, AudioRenderer, ControlSendError, Engine, EngineHandle,
@@ -32,6 +36,7 @@ use rdaw_engine::{
     Recording, METER_BUS_CAP,
 };
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use tokio::sync::broadcast;
 
 use crate::audio::{self, Output};
@@ -357,6 +362,19 @@ pub struct Dispatcher {
     /// through its return ring and the free lands on this thread,
     /// never the audio thread.
     audio_buffers: HashMap<(String, u32), Arc<[f32]>>,
+    /// Music review (experiment): analyses opened this session by id,
+    /// each with the BLAKE3 hash of the recording it was verified
+    /// against. Never in the doc, never in history.
+    music_analyses: HashMap<String, (Arc<MusicAnalysis>, String)>,
+    /// The music-review preview the engine copy carries: (analysis id,
+    /// clip id, mode). Applied in `compile_for_engine` only.
+    music_preview: Option<(String, String, PreviewMode)>,
+    /// Which provider made each opened analysis ("saved", "live", "simulated").
+    music_provider: HashMap<String, String>,
+    /// Music review: worker config, cache and private job dirs.
+    music_dir: PathBuf,
+    /// Running/finished live analyses by job id (`music-<n>`).
+    music_jobs: BTreeMap<String, MusicJobEntry>,
     /// `AudioFile::hash`es whose decode failed — remembered so a bad
     /// file is not re-decoded on every dispatch. A blob that is not on
     /// disk yet is NOT failed: it is retried on the next dispatch.
@@ -465,6 +483,11 @@ impl Dispatcher {
             #[cfg(feature = "audio-out")]
             input_device: None,
             audio_buffers: HashMap::new(),
+            music_analyses: HashMap::new(),
+            music_preview: None,
+            music_provider: HashMap::new(),
+            music_dir: crate::settings::settings_dir().join("music-review"),
+            music_jobs: BTreeMap::new(),
             audio_decode_failed: HashSet::new(),
             font_load_failed: HashSet::new(),
             recording: None,
@@ -540,7 +563,16 @@ impl Dispatcher {
     /// all file I/O and WAV decode happens on THIS (dispatch) thread,
     /// never the audio thread.
     fn compile_for_engine(&mut self, sample_rate: u32) -> EngineProject {
-        let project = self.project_for_engine();
+        let mut project = self.project_for_engine();
+        // A clip that moved is re-placed here; one that is gone or plays
+        // another recording just drops the preview track.
+        if let Some((aid, clip, mode)) = &self.music_preview {
+            if let Some((a, hash)) = self.music_analyses.get(aid) {
+                if let Ok(p) = music_review::overlay_project(&project, a, hash, clip, *mode) {
+                    project = p;
+                }
+            }
+        }
         let audio = self.engine_audio(&project, sample_rate);
         let mut ep = compile_with_audio(&project, sample_rate, &audio);
         if self.net.remote_dirty {
@@ -2213,6 +2245,12 @@ impl Dispatcher {
                     });
                 }
                 if let Command::CancelJob { job_id } = &cmd {
+                    if let Some(value) = self.cancel_music_job(job_id) {
+                        return Ok(DispatchOk {
+                            value,
+                            changed: landed,
+                        });
+                    }
                     // Capture jobs are the dispatcher's own table —
                     // checked first so a running take is aborted (its
                     // cancel also hands the transport back). Then the
@@ -2317,6 +2355,139 @@ impl Dispatcher {
                     // stems landing does.
                     let ok = DispatchOk {
                         value: json!({ "pattern_id": pattern_id }),
+                        changed: true,
+                    };
+                    self.push_project_change(before)?;
+                    return Ok(ok);
+                }
+                // Music review: host-only, nothing lands in the doc.
+                if let Command::OpenMusicAnalysis { path, clip } = &cmd {
+                    if matches!(kind, OriginKind::Agent) {
+                        return Err(CoreError::new(
+                            "invalid_args",
+                            "open_music_analysis reads a file the user picks; agents cannot pass paths. Ask the user to select the audio clip and click Music review → Open saved analysis.",
+                        ));
+                    }
+                    let value = self.open_music_analysis(path, clip)?;
+                    return Ok(DispatchOk {
+                        value,
+                        changed: landed,
+                    });
+                }
+                if let Command::PreviewMusicAnalysis {
+                    analysis,
+                    clip,
+                    mode,
+                } = &cmd
+                {
+                    let value = self.preview_music_analysis(
+                        analysis.as_deref(),
+                        clip.as_deref(),
+                        mode.as_deref(),
+                    )?;
+                    // A view swap like preview_moment: push what the
+                    // engine plays, keep the transport rolling.
+                    self.push_engine_inner(true, false, None, before)?;
+                    return Ok(DispatchOk {
+                        value,
+                        changed: landed,
+                    });
+                }
+                if let Command::AnalyzeMusic {
+                    clip,
+                    range,
+                    run_again,
+                } = &cmd
+                {
+                    let value = self.analyze_music(clip, *range, run_again.unwrap_or(false))?;
+                    return Ok(DispatchOk {
+                        value,
+                        changed: landed,
+                    });
+                }
+                if let Command::SetMusicWorker {
+                    python,
+                    sheet,
+                    mert,
+                    manifest,
+                    simulate,
+                } = &cmd
+                {
+                    let set = [
+                        python.as_deref(),
+                        sheet.as_deref(),
+                        mert.as_deref(),
+                        manifest.as_deref(),
+                    ];
+                    if matches!(kind, OriginKind::Agent)
+                        && (set.iter().any(Option::is_some) || simulate.is_some())
+                    {
+                        return Err(CoreError::new(
+                            "invalid_args",
+                            "only the user sets up the local analysis worker (Music review → Set up); call set_music_worker with no args to check it",
+                        ));
+                    }
+                    let value = self.set_music_worker(set, *simulate)?;
+                    return Ok(DispatchOk {
+                        value,
+                        changed: landed,
+                    });
+                }
+                if let Command::CorrectMusic {
+                    analysis,
+                    op,
+                    item,
+                    label,
+                    at_sec,
+                    start_sec,
+                    end_sec,
+                } = &cmd
+                {
+                    let edit = MusicEdit {
+                        op,
+                        item: item.as_deref(),
+                        label: label.as_deref(),
+                        at_sec: *at_sec,
+                        start_sec: *start_sec,
+                        end_sec: *end_sec,
+                    };
+                    let value = self.correct_music(analysis, &edit, &origin)?;
+                    let changed = op != "view";
+                    if changed {
+                        self.push_project_change(before)?;
+                    }
+                    return Ok(DispatchOk { value, changed });
+                }
+                if let Command::ApplyMusicAnalysis {
+                    track,
+                    analysis,
+                    clip,
+                    lane,
+                    range,
+                } = &cmd
+                {
+                    if lane.as_deref() == Some("sections") {
+                        let value = self.apply_music_sections(analysis, clip, *range, &origin)?;
+                        let ok = DispatchOk {
+                            value,
+                            changed: true,
+                        };
+                        self.push_project_change(before)?;
+                        return Ok(ok);
+                    }
+                    let track = track.as_deref().ok_or_else(|| {
+                        CoreError::new(
+                            "invalid_args",
+                            "pass `track`: a melodic instrument track for the notes (add_track with instrument_preset \"gm_000\")",
+                        )
+                    })?;
+                    let (notes, opts) =
+                        self.music_apply_plan(analysis, clip, lane.as_deref(), *range)?;
+                    let (pattern_id, count) = self
+                        .core
+                        .land_transcription(track, &notes, &opts, &origin)?;
+                    let ok = DispatchOk {
+                        value: json!({ "pattern_id": pattern_id, "notes": count }),
                         changed: true,
                     };
                     self.push_project_change(before)?;
@@ -2850,6 +3021,14 @@ impl Dispatcher {
                         self.sync_meters_from_engine();
                         self.core.query(Query::GetMeters {})?
                     }
+                    // Music review reads: opened analyses are host state.
+                    Query::GetMusicalContext {
+                        ref clip,
+                        range,
+                        ref lane,
+                        cursor,
+                    } => self.musical_context(clip, range, lane.as_deref(), cursor)?,
+                    Query::CompareMusic { ref clip, range } => self.compare_music(clip, range)?,
                     // `ml_status` is host state — model downloads and
                     // folder index jobs the document core never sees
                     // (it would answer `engine_required`). Served
@@ -2865,6 +3044,12 @@ impl Dispatcher {
                     // reports done; landing new tracks counts as
                     // changed so ws clients get the push.
                     Query::JobStatus { ref job_id } => {
+                        if let Some(value) = self.music_job_status(job_id) {
+                            return Ok(DispatchOk {
+                                value,
+                                changed: false,
+                            });
+                        }
                         let stems = self.harvest_stem_jobs(before.clone())?;
                         // The first poll that sees a take complete reports
                         // it `running` with every bar in (the "processing"
@@ -4474,6 +4659,10 @@ impl Dispatcher {
     /// onnxruntime/ureq C code that must not outlive the dispatcher
     /// into process exit.
     pub fn shutdown(&mut self) {
+        // Stop live music analyses: no worker outlives the app.
+        for e in self.music_jobs.values_mut() {
+            e.job.cancel();
+        }
         if let Some(mut job) = self.capture.take() {
             if let Some(rec) = job.recording.take() {
                 drop(rec);
@@ -4483,6 +4672,1207 @@ impl Dispatcher {
         self.abort_recording();
         ml::shutdown(&self.ml);
     }
+}
+
+impl Dispatcher {
+    /// `open_music_analysis`: read + validate a user-picked saved
+    /// analysis and check its SHA-256 against the clip's recording.
+    fn open_music_analysis(&mut self, path: &str, clip: &str) -> Result<Value, CoreError> {
+        let p = Path::new(path.trim());
+        let meta = std::fs::metadata(p).map_err(|e| {
+            CoreError::new(
+                "invalid_args",
+                format!(
+                    "cannot read the analysis file ({e}); pick the saved normalized.json again"
+                ),
+            )
+        })?;
+        if !meta.is_file() || meta.len() > music_review::MUSIC_ANALYSIS_MAX_BYTES {
+            return Err(CoreError::new(
+                "invalid_args",
+                "pick a saved normalized.json file (at most 16 MiB)",
+            ));
+        }
+        let bytes = std::fs::read(p)
+            .map_err(|e| CoreError::new("io", format!("cannot read the analysis file: {e}")))?;
+        let a = MusicAnalysis::parse(&bytes)?;
+        let project = self.core.project();
+        let clips: Vec<String> = project
+            .tracks
+            .iter()
+            .flat_map(|t| t.clips.iter())
+            .filter_map(|c| match c {
+                Clip::AudioClip { id, .. } => Some(id.clone()),
+                _ => None,
+            })
+            .collect();
+        let file = project
+            .tracks
+            .iter()
+            .flat_map(|t| t.clips.iter())
+            .find_map(|c| match c {
+                Clip::AudioClip {
+                    id, takes, active, ..
+                } if id == clip => takes.get(*active),
+                _ => None,
+            })
+            .and_then(|take| project.audio.get(&take.audio))
+            .ok_or_else(|| {
+                CoreError::new(
+                    "invalid_args",
+                    format!(
+                        "no audio clip \"{clip}\"; audio clip ids: {}",
+                        clips.join(", ")
+                    ),
+                )
+            })?;
+        let blob = self.core.media_dir().join(&file.hash);
+        let digest = sha256_file(&blob)?;
+        if digest != a.sha256 {
+            return Err(CoreError::new(
+                "recording_mismatch",
+                "this analysis was made from a different recording than this clip plays (SHA-256 differs); select the clip of the original file, imported unchanged",
+            ));
+        }
+        let duration_us = file.frames as u128 * 1_000_000 / u128::from(file.sample_rate.max(1));
+        // One source frame of slack for rate rounding.
+        if u128::from(a.end_us) > duration_us + 1_000_000 / u128::from(file.sample_rate.max(1)) + 1
+        {
+            return Err(CoreError::new(
+                "recording_mismatch",
+                "the analysis region runs past the end of this recording",
+            ));
+        }
+        let id = format!("ma-{}", self.music_analyses.len() + 1);
+        let value = analysis_reply(&id, &a, "saved");
+        self.music_provider.insert(id.clone(), "saved".into());
+        self.music_analyses
+            .insert(id, (Arc::new(a), file.hash.clone()));
+        Ok(value)
+    }
+}
+
+/// The dock's view of an opened analysis (no paths).
+fn analysis_reply(id: &str, a: &MusicAnalysis, provider: &str) -> Value {
+    {
+        let sec = |us: u64| us as f64 / 1_000_000.0;
+        let notes: Vec<Value> = a
+            .notes
+            .iter()
+            .take(20_000)
+            .map(|n| {
+                json!([
+                    sec(n.start_us),
+                    sec(n.end_us),
+                    n.pitch,
+                    u8::from(n.lane == Lane::Instrumental)
+                ])
+            })
+            .collect();
+        json!({
+            "analysis_id": id,
+            "provider": provider,
+            "range_sec": [sec(a.start_us), sec(a.end_us)],
+            "vocal_notes": a.lane_count(Lane::Vocal),
+            "instrumental_notes": a.lane_count(Lane::Instrumental),
+            "chords": a.chords.len(),
+            "beats": a.beats_us.len(),
+            "bars": a.bars_us.len(),
+            "key": a.key,
+            "meter": a.meter,
+            "bpm": a.bar_bpm().map(|b| (b * 10.0).round() / 10.0),
+            "notes": notes,
+            "notes_truncated": a.notes.len() > 20_000,
+            "harmony": harmony(a),
+        })
+    }
+}
+
+/// A music read's range: (start, end, missing spans, warnings).
+type MusicRange = (f64, f64, Vec<[f64; 2]>, Vec<String>);
+
+/// One `correct_music` call's arguments.
+struct MusicEdit<'a> {
+    op: &'a str,
+    item: Option<&'a str>,
+    label: Option<&'a str>,
+    at_sec: Option<f64>,
+    start_sec: Option<f64>,
+    end_sec: Option<f64>,
+}
+
+/// The reviewed chords and sections of `a` with `corrections` laid
+/// over them, in recording seconds.
+fn review_json(a: &MusicAnalysis, corrections: &[MusicCorrection]) -> Value {
+    let flats = music_review::key_uses_flats(a.key.as_deref());
+    let sec = |us: u64| us as f64 / 1_000_000.0;
+    let mut out = json!({ "conflicts": [] });
+    for (kind, key) in [("chord", "chords"), ("section", "sections")] {
+        let corr: Vec<&MusicCorrection> = corrections
+            .iter()
+            .filter(|c| c.recording == a.sha256 && c.kind == kind)
+            .collect();
+        let (items, conflicts) = music_review::review_items(kind, &a.predictions(kind), &corr);
+        let show = |l: &str| {
+            if kind == "chord" {
+                l.split(" + ")
+                    .map(|p| music_review::chord_view(p, flats).display)
+                    .collect::<Vec<_>>()
+                    .join(" + ")
+            } else {
+                l.to_string()
+            }
+        };
+        out[key] = items
+            .iter()
+            .take(5_000)
+            .map(|it| {
+                json!({
+                    "id": it.id, "start": sec(it.start_us), "end": sec(it.end_us),
+                    "label": it.label, "display": show(&it.label),
+                    "predicted": it.predicted, "predicted_display": show(&it.predicted),
+                    "corrected": it.corrected, "locked": it.locked,
+                    "proposal": it.proposal.as_deref().map(show),
+                })
+            })
+            .collect();
+        out["conflicts"]
+            .as_array_mut()
+            .expect("array")
+            .extend(conflicts.into_iter().map(Value::from));
+    }
+    out
+}
+
+/// Chords (raw + display), bars and sections for the dock's ruler, in
+/// recording seconds; capped like the notes.
+fn harmony(a: &MusicAnalysis) -> Value {
+    let sec = |us: u64| us as f64 / 1_000_000.0;
+    let flats = music_review::key_uses_flats(a.key.as_deref());
+    json!({
+        "key": a.key.as_deref().map(music_review::key_display),
+        "chords": a.chords.iter().take(5_000).map(|c| json!([sec(c.start_us), sec(c.end_us), c.label, music_review::chord_view(&c.label, flats).display])).collect::<Vec<_>>(),
+        "bars": a.bars_us.iter().take(5_000).map(|b| sec(*b)).collect::<Vec<_>>(),
+        "sections": a.sections.iter().take(1_000).map(|(s, l)| json!([sec(*s), l])).collect::<Vec<_>>(),
+    })
+}
+
+/// A live analysis job and, once harvested, its final status.
+pub(crate) struct MusicJobEntry {
+    job: MusicJob,
+    finished: Option<Value>,
+}
+
+impl Dispatcher {
+    #[cfg(test)]
+    fn set_music_dir(&mut self, dir: PathBuf) {
+        self.music_dir = dir;
+    }
+
+    /// `set_music_worker`: merge the given settings, save, report.
+    fn set_music_worker(
+        &mut self,
+        set: [Option<&str>; 4],
+        simulate: Option<bool>,
+    ) -> Result<Value, CoreError> {
+        let mut cfg = music_worker::load_config(&self.music_dir);
+        let [python, sheet, mert, manifest] = set;
+        let path = |s: &str| (!s.trim().is_empty()).then(|| PathBuf::from(s.trim()));
+        if let Some(p) = python {
+            cfg.python = path(p);
+        }
+        if let Some(p) = sheet {
+            cfg.sheet = path(p);
+        }
+        if let Some(p) = mert {
+            cfg.mert = path(p);
+        }
+        if let Some(p) = manifest {
+            cfg.manifest = path(p);
+        }
+        if let Some(s) = simulate {
+            cfg.simulate = s;
+        }
+        if set.iter().any(Option::is_some) || simulate.is_some() {
+            music_worker::save_config(&self.music_dir, &cfg)?;
+        }
+        Ok(cfg.status())
+    }
+
+    /// `analyze_music`: cache hit → the analysis now; else a job id.
+    fn analyze_music(
+        &mut self,
+        clip: &str,
+        range: Option<SecRange>,
+        run_again: bool,
+    ) -> Result<Value, CoreError> {
+        let cfg = music_worker::load_config(&self.music_dir);
+        let missing = cfg.missing();
+        if !missing.is_empty() {
+            return Err(CoreError::new(
+                "worker_not_ready",
+                format!("the local analysis worker is not set up (missing: {}); open Music review → Set up", missing.join(", ")),
+            ));
+        }
+        let project = self.core.project();
+        let (take, len) = project
+            .tracks
+            .iter()
+            .flat_map(|t| t.clips.iter())
+            .find_map(|c| match c {
+                Clip::AudioClip {
+                    id,
+                    takes,
+                    active,
+                    len,
+                    ..
+                } if id == clip => takes.get(*active).map(|t| (t.clone(), *len)),
+                _ => None,
+            })
+            .ok_or_else(|| CoreError::new("invalid_args", format!("no audio clip \"{clip}\"")))?;
+        let file = project
+            .audio
+            .get(&take.audio)
+            .ok_or_else(|| CoreError::new("invalid_args", "the clip's recording is missing"))?;
+        let rate = file.sample_rate.max(1);
+        let dur = file.frames as f64 / f64::from(rate);
+        let clip_sec = len as f64 * 60.0 / (f64::from(PPQ) * project.tempo_bpm);
+        let (r0, r1) = match range {
+            Some(r) => (r.start_sec, r.end_sec),
+            None => (
+                take.src_offset_sec,
+                (take.src_offset_sec + clip_sec).min(dur),
+            ),
+        };
+        if !(r0.is_finite() && r1.is_finite()) || r0 < 0.0 || r1 > dur + 1e-6 || r1 <= r0 {
+            return Err(CoreError::new(
+                "invalid_args",
+                format!("range must sit inside the recording (0–{dur:.3} s) with end after start"),
+            ));
+        }
+        if r1 - r0 > music_worker::MAX_REGION_SEC {
+            return Err(CoreError::new(
+                "invalid_args",
+                format!(
+                    "analyse at most {} s at once; e.g. {r0:.1}–{:.1} s",
+                    music_worker::MAX_REGION_SEC,
+                    r0 + music_worker::MAX_REGION_SEC
+                ),
+            ));
+        }
+        let blob = self.core.media_dir().join(&file.hash);
+        let region = Region {
+            sha256: music_worker::sha256_file(&blob)?,
+            start_frame: (r0 * f64::from(rate)).round() as u64,
+            end_frame: ((r1 * f64::from(rate)).round() as u64).min(file.frames),
+            rate,
+        };
+        let preset = "default";
+        let key = music_worker::cache_key(&region, &cfg, preset);
+        let cached = self
+            .music_dir
+            .join("cache")
+            .join(format!("{key}.events.json"));
+        if !run_again {
+            if let Ok(bytes) = std::fs::read(&cached) {
+                if let Ok(a) = MusicAnalysis::from_events(
+                    &bytes,
+                    &region.sha256,
+                    region.start_frame,
+                    region.end_frame,
+                    rate,
+                ) {
+                    let id = format!("ma-{}", self.music_analyses.len() + 1);
+                    let mut v = analysis_reply(&id, &a, cfg.provider());
+                    self.music_provider
+                        .insert(id.clone(), cfg.provider().into());
+                    v["cached"] = json!(true);
+                    self.music_analyses
+                        .insert(id, (Arc::new(a), file.hash.clone()));
+                    return Ok(v);
+                }
+            }
+        }
+        if let Some((id, _)) = self
+            .music_jobs
+            .iter()
+            .find(|(_, e)| e.finished.is_none() && e.job.key == key)
+        {
+            return Ok(json!({ "job_id": id, "provider": cfg.provider() }));
+        }
+        let id = format!("music-{}", self.music_jobs.len() + 1);
+        let job_dir = self
+            .music_dir
+            .join("jobs")
+            .join(format!("{id}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&job_dir);
+        let provider = cfg.provider();
+        let (state, child) = music_worker::start(cfg, blob, region.clone(), job_dir, preset);
+        self.music_jobs.insert(
+            id.clone(),
+            MusicJobEntry {
+                job: MusicJob {
+                    clip: clip.to_string(),
+                    region,
+                    audio_hash: file.hash.clone(),
+                    key,
+                    provider,
+                    state,
+                    child,
+                    started: std::time::Instant::now(),
+                    cancelled: false,
+                },
+                finished: None,
+            },
+        );
+        Ok(json!({ "job_id": id, "provider": provider }))
+    }
+
+    /// `job_status` for a music job: progress, or the harvested result
+    /// (a new analysis id, cached for repeats).
+    fn music_job_status(&mut self, job_id: &str) -> Option<Value> {
+        let entry = self.music_jobs.get_mut(job_id)?;
+        if let Some(v) = &entry.finished {
+            return Some(v.clone());
+        }
+        let job = &entry.job;
+        let (stage, load_s, analysis_s, result) = {
+            let mut s = job.state.lock().expect("state lock");
+            (s.stage.clone(), s.load_s, s.analysis_s, s.result.take())
+        };
+        let total_s = job.started.elapsed().as_secs_f64();
+        let Some(result) = result else {
+            return Some(
+                json!({ "job_id": job_id, "state": "running", "stage": stage, "provider": job.provider, "elapsed_s": total_s, "load_s": load_s }),
+            );
+        };
+        let timing = json!({ "load_s": load_s, "analysis_s": analysis_s, "total_s": total_s });
+        let r = &job.region;
+        let finished = match result.and_then(|bytes| {
+            let a =
+                MusicAnalysis::from_events(&bytes, &r.sha256, r.start_frame, r.end_frame, r.rate)?;
+            Ok((a, bytes))
+        }) {
+            Ok((a, bytes)) => {
+                // Atomic promote: a complete cache file or none.
+                let dir = self.music_dir.join("cache");
+                let tmp = dir.join(format!("{}.tmp", job.key));
+                let _ = std::fs::create_dir_all(&dir)
+                    .and_then(|()| std::fs::write(&tmp, &bytes))
+                    .and_then(|()| {
+                        std::fs::rename(&tmp, dir.join(format!("{}.events.json", job.key)))
+                    });
+                let id = format!("ma-{}", self.music_analyses.len() + 1);
+                let analysis = analysis_reply(&id, &a, job.provider);
+                self.music_provider.insert(id.clone(), job.provider.into());
+                self.music_analyses
+                    .insert(id, (Arc::new(a), job.audio_hash.clone()));
+                json!({ "job_id": job_id, "state": "done", "clip": job.clip, "analysis": analysis, "timing": timing })
+            }
+            Err(e) => {
+                json!({ "job_id": job_id, "state": "failed", "error": { "code": e.code, "message": e.message }, "timing": timing })
+            }
+        };
+        entry.finished = Some(finished.clone());
+        Some(finished)
+    }
+
+    /// `cancel_job` for a music job; late output is dropped.
+    fn cancel_music_job(&mut self, job_id: &str) -> Option<Value> {
+        let entry = self.music_jobs.get_mut(job_id)?;
+        if entry.finished.is_none() {
+            entry.job.cancel();
+            entry.finished = Some(json!({ "job_id": job_id, "state": "cancelled" }));
+        }
+        entry.finished.clone()
+    }
+}
+
+impl Dispatcher {
+    /// `apply_music_analysis`: the lane's notes inside `range` as
+    /// seconds from the range start, landing at the range's tick — the
+    /// same landing `transcribe_audio` uses, with no grid and no snap.
+    fn music_apply_plan(
+        &self,
+        analysis: &str,
+        clip: &str,
+        lane: Option<&str>,
+        range: Option<SecRange>,
+    ) -> Result<(Vec<HumNote>, TranscribeOpts), CoreError> {
+        let (a, hash) = self.music_analyses.get(analysis).ok_or_else(|| {
+            CoreError::new(
+                "invalid_args",
+                format!("unknown analysis \"{analysis}\"; open one with Music review → Open saved analysis"),
+            )
+        })?;
+        let chords = lane == Some("chords");
+        let lane = match lane.unwrap_or("vocal") {
+            "vocal" | "chords" => Lane::Vocal,
+            "instrumental" => Lane::Instrumental,
+            l => {
+                return Err(CoreError::new(
+                    "invalid_args",
+                    format!(
+                    "lane \"{l}\" is not \"vocal\", \"instrumental\", \"chords\" or \"sections\""
+                ),
+                ))
+            }
+        };
+        if !chords && a.lane_count(lane) == 0 {
+            return Err(CoreError::new(
+                "invalid_args",
+                "the analysis predicted no notes in that lane, so there is nothing to apply; pick the other lane",
+            ));
+        }
+        let project = self.core.project();
+        let p = music_review::clip_placement(&project, hash, clip)?;
+        let (w0, w1) = p.window_us();
+        let lo = (a.start_us as f64).max(w0) / 1e6;
+        let hi = (a.end_us as f64).min(w1) / 1e6;
+        let (r0, r1) = range.map_or((lo, hi), |r| (r.start_sec, r.end_sec));
+        if !(r0.is_finite() && r1.is_finite()) || r0 < lo - 1e-6 || r1 > hi + 1e-6 || r1 <= r0 {
+            return Err(CoreError::new(
+                "invalid_args",
+                format!("range must sit inside {lo:.3}–{hi:.3} s (the analysis inside this clip) with end after start"),
+            ));
+        }
+        let max_sec = PATTERN_LEN_MAX as f64 * 60.0 / (f64::from(PPQ) * project.tempo_bpm);
+        if r1 - r0 > max_sec + 1e-6 {
+            return Err(CoreError::new(
+                "invalid_args",
+                format!(
+                    "{:.1} s is longer than one pattern ({} bars = {max_sec:.1} s at {} BPM); apply {r0:.1}–{:.1} s first, then the rest",
+                    r1 - r0,
+                    PATTERN_LEN_MAX / BAR_TICKS,
+                    project.tempo_bpm,
+                    r0 + max_sec
+                ),
+            ));
+        }
+        let notes: Vec<HumNote> = if chords {
+            // Generated block chords from the predicted labels, root in
+            // octave 3 — accompaniment, never "extracted instruments".
+            let flats = music_review::key_uses_flats(a.key.as_deref());
+            let project = self.core.project();
+            let corr: Vec<&MusicCorrection> = project
+                .music_corrections
+                .iter()
+                .filter(|c| c.recording == a.sha256 && c.kind == "chord")
+                .collect();
+            let (items, _) = music_review::review_items("chord", &a.predictions("chord"), &corr);
+            items
+                .iter()
+                .filter_map(|c| {
+                    let (pc, iv) = music_review::chord_view(&c.label, flats).tones?;
+                    let s = (c.start_us as f64 / 1e6).max(r0);
+                    let e = (c.end_us as f64 / 1e6).min(r1);
+                    (e > s).then(|| {
+                        iv.iter().map(move |i| HumNote {
+                            start_sec: s - r0,
+                            end_sec: e - r0,
+                            midi: 48 + pc + i,
+                            velocity: DEFAULT_VELOCITY as f32,
+                        })
+                    })
+                })
+                .flatten()
+                .collect()
+        } else {
+            a.notes
+                .iter()
+                .filter(|n| n.lane == lane)
+                .filter_map(|n| {
+                    let s = (n.start_us as f64 / 1e6).max(r0);
+                    let e = (n.end_us as f64 / 1e6).min(r1);
+                    (e > s && n.start_us as f64 / 1e6 >= r0 - 1e-9).then_some(HumNote {
+                        start_sec: s - r0,
+                        end_sec: e - r0,
+                        midi: n.pitch,
+                        velocity: DEFAULT_VELOCITY as f32,
+                    })
+                })
+                .collect()
+        };
+        if notes.is_empty() {
+            return Err(CoreError::new(
+                "invalid_args",
+                "no notes start in that range; widen it",
+            ));
+        }
+        let at = p.tick_of(r0 * 1e6).max(0) as u64;
+        Ok((
+            notes,
+            TranscribeOpts {
+                key_snap: false,
+                grid: 0,
+                min_key: 0,
+                max_key: 127,
+                at,
+            },
+        ))
+    }
+
+    /// The newest opened analysis of `clip`'s recording, with where the
+    /// clip sits.
+    fn music_for_clip(
+        &self,
+        clip: &str,
+    ) -> Result<(String, Arc<MusicAnalysis>, music_review::ClipPlacement), CoreError> {
+        let project = self.core.project();
+        let mut best: Option<(u32, String, Arc<MusicAnalysis>, music_review::ClipPlacement)> = None;
+        let mut other = None;
+        for (id, (a, hash)) in &self.music_analyses {
+            match music_review::clip_placement(&project, hash, clip) {
+                Ok(p) => {
+                    let n = id.trim_start_matches("ma-").parse().unwrap_or(0);
+                    if best.as_ref().is_none_or(|b| n > b.0) {
+                        best = Some((n, id.clone(), Arc::clone(a), p));
+                    }
+                }
+                Err(e) if e.code != "recording_mismatch" => other = Some(e),
+                Err(_) => {}
+            }
+        }
+        if let Some((_, id, a, p)) = best {
+            return Ok((id, a, p));
+        }
+        Err(other.unwrap_or_else(|| {
+            CoreError::new(
+                "no_analysis",
+                format!("clip \"{clip}\" has no opened analysis yet; open a saved one (open_music_analysis) or run analyze_music, which runs the local model"),
+            )
+        }))
+    }
+
+    /// Range (recording seconds) for a music read: default the analysis
+    /// ∩ clip window; returns (r0, r1, missing spans, warnings).
+    fn music_range(
+        a: &MusicAnalysis,
+        p: &music_review::ClipPlacement,
+        range: Option<SecRange>,
+    ) -> Result<MusicRange, CoreError> {
+        let (w0, w1) = p.window_us();
+        let (a0, a1) = (a.start_us as f64 / 1e6, a.end_us as f64 / 1e6);
+        let (r0, r1) = range.map_or(((a0 * 1e6).max(w0) / 1e6, (a1 * 1e6).min(w1) / 1e6), |r| {
+            (r.start_sec, r.end_sec)
+        });
+        if !(r0.is_finite() && r1.is_finite() && r1 > r0) {
+            return Err(CoreError::new(
+                "invalid_args",
+                format!("range needs start_sec < end_sec; the analysis covers {a0:.3}–{a1:.3} s of the recording"),
+            ));
+        }
+        let mut missing = Vec::new();
+        let mut warnings = Vec::new();
+        if r0 < a0 {
+            missing.push([r0, a0.min(r1)]);
+        }
+        if r1 > a1 {
+            missing.push([a1.max(r0), r1]);
+        }
+        if !missing.is_empty() {
+            warnings.push(format!(
+                "the analysis only covers {a0:.3}–{a1:.3} s; nothing is known outside it"
+            ));
+        }
+        if r0 * 1e6 < w0 - 1.0 || r1 * 1e6 > w1 + 1.0 {
+            warnings.push(format!(
+                "part of the range is outside what the clip plays ({:.3}–{:.3} s); ticks there fall off the clip",
+                w0 / 1e6,
+                w1 / 1e6
+            ));
+        }
+        Ok((r0, r1, missing, warnings))
+    }
+
+    fn music_source(&self, id: &str, a: &MusicAnalysis) -> Value {
+        let provider = match self.music_provider.get(id).map(String::as_str) {
+            Some("live") => "live analysis",
+            Some("simulated") => "simulated (not a real model)",
+            _ => "saved replay",
+        };
+        json!({ "analysis_id": id, "provider": provider, "version": a.version, "recording": format!("sha256:{}…", &a.sha256[..12.min(a.sha256.len())]) })
+    }
+
+    /// `get_musical_context`: read only.
+    fn musical_context(
+        &self,
+        clip: &str,
+        range: Option<SecRange>,
+        lane: Option<&str>,
+        cursor: Option<u32>,
+    ) -> Result<Value, CoreError> {
+        let (id, a, p) = self.music_for_clip(clip)?;
+        let lane_name = lane.unwrap_or("vocal");
+        let lane_v = match lane_name {
+            "vocal" => Lane::Vocal,
+            "instrumental" => Lane::Instrumental,
+            l => {
+                return Err(CoreError::new(
+                    "invalid_args",
+                    format!("lane \"{l}\" is not \"vocal\" or \"instrumental\" (chords and sections are always included)"),
+                ))
+            }
+        };
+        let (r0, r1, missing, mut warnings) = Self::music_range(&a, &p, range)?;
+        let (u0, u1) = (r0 * 1e6, r1 * 1e6);
+        let ms = |us: u64| (us as f64 / 1000.0).round() / 1000.0;
+        let flats = music_review::key_uses_flats(a.key.as_deref());
+        let mut notes: Vec<&music_review::AnalysisNote> = a
+            .notes
+            .iter()
+            .filter(|n| n.lane == lane_v && (n.start_us as f64) >= u0 && (n.start_us as f64) < u1)
+            .collect();
+        notes.sort_by_key(|n| (n.start_us, n.pitch, n.end_us));
+        let off = cursor.unwrap_or(0) as usize;
+        let page: Vec<Value> = notes
+            .iter()
+            .skip(off)
+            .take(100)
+            .map(|n| {
+                let name = if flats { rdaw_core::theory::note_name_flat(n.pitch) } else { rdaw_core::theory::note_name(n.pitch) };
+                json!({ "start": ms(n.start_us), "end": ms(n.end_us), "pitch": n.pitch, "name": name, "tick": p.tick_of(n.start_us as f64) })
+            })
+            .collect();
+        let next = (off + 100 < notes.len()).then_some(off + 100);
+        if a.lane_count(lane_v) == 0 {
+            warnings.push(format!(
+                "the analysis predicted no {lane_name} notes, so there is nothing to show or apply; chord backing is generated from chord labels, not an extracted {lane_name} part"
+            ));
+        }
+        let project = self.core.project();
+        let review = review_json(&a, &project.music_corrections);
+        let inside = |v: &Value| {
+            v["end"].as_f64().unwrap_or(0.0) > r0 && v["start"].as_f64().unwrap_or(0.0) < r1
+        };
+        let accepted = |key: &str| -> Vec<Value> {
+            review[key]
+                .as_array()
+                .map(|xs| {
+                    xs.iter()
+                        .filter(|v| inside(v))
+                        .take(200)
+                        .map(|v| json!({ "start": v["start"], "end": v["end"], "label": v["display"], "predicted": v["predicted_display"], "corrected": v["corrected"], "locked": v["locked"], "tick": p.tick_of(v["start"].as_f64().unwrap_or(0.0) * 1e6) }))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let chords = accepted("chords");
+        let sections = accepted("sections");
+        let corrections = chords
+            .iter()
+            .chain(&sections)
+            .filter(|v| v["corrected"] == true)
+            .count();
+        let key = a.key.as_deref().map(music_review::key_display);
+        let bpm = a.bar_bpm().map(|b| (b * 10.0).round() / 10.0);
+        let meter = a.meter.map(|m| format!("{}/{}", m[0], m[1]));
+        let progression: Vec<&str> = chords
+            .iter()
+            .take(8)
+            .filter_map(|c| c["label"].as_str())
+            .collect();
+        let source = self.music_source(&id, &a);
+        let summary = format!(
+            "{}, {}, {}; {} {lane_name} notes from {r0:.3} to {r1:.3} s; chords {}{}; {} correction(s) here. Source: {} ({id}).",
+            key.as_deref().unwrap_or("key unknown"),
+            meter.as_deref().unwrap_or("meter unknown"),
+            bpm.map_or("tempo unknown".to_string(), |b| format!("{b} BPM from bar spacing")),
+            notes.len(),
+            if progression.is_empty() { "none".to_string() } else { progression.join(" ") },
+            if chords.len() > 8 { " …" } else { "" },
+            corrections,
+            source["provider"].as_str().unwrap_or_default(),
+        );
+        Ok(json!({
+            "summary": summary,
+            "source": source,
+            "units": { "time": "recording seconds", "tick": "project ticks, PPQ 960", "pitch": "MIDI note number" },
+            "range": [r0, r1],
+            "coverage": { "analysis": [ms(a.start_us), ms(a.end_us)], "missing": missing },
+            "key": key, "meter": meter, "bpm": bpm,
+            "bars": a.bars_us.iter().filter(|b| (**b as f64) >= u0 && (**b as f64) < u1).take(64).map(|b| json!({ "start": ms(*b), "tick": p.tick_of(*b as f64) })).collect::<Vec<_>>(),
+            "chords": chords,
+            "sections": sections,
+            "notes": { "lane": lane_name, "total": notes.len(), "page": page, "next_cursor": next },
+            "warnings": warnings,
+        }))
+    }
+
+    /// `compare_music`: the person's corrections vs the prediction.
+    fn compare_music(&self, clip: &str, range: Option<SecRange>) -> Result<Value, CoreError> {
+        let (id, a, p) = self.music_for_clip(clip)?;
+        let (r0, r1, missing, warnings) = Self::music_range(&a, &p, range)?;
+        let review = review_json(&a, &self.core.project().music_corrections);
+        let mut changes = Vec::new();
+        let mut unchanged = 0;
+        for (key, kind) in [("chords", "chord"), ("sections", "section")] {
+            for v in review[key].as_array().into_iter().flatten() {
+                let (s, e) = (
+                    v["start"].as_f64().unwrap_or(0.0),
+                    v["end"].as_f64().unwrap_or(0.0),
+                );
+                if e <= r0 || s >= r1 {
+                    continue;
+                }
+                if v["corrected"] == true {
+                    changes.push(json!({ "kind": kind, "start": s, "end": e, "predicted": v["predicted_display"], "accepted": v["display"], "locked": v["locked"], "rerun_proposal": v["proposal"], "tick": p.tick_of(s * 1e6) }));
+                } else {
+                    unchanged += 1;
+                }
+            }
+        }
+        changes.truncate(200);
+        let summary = if changes.is_empty() {
+            format!(
+                "No corrections between {r0:.3} and {r1:.3} s; everything there is as predicted."
+            )
+        } else {
+            let parts: Vec<String> = changes
+                .iter()
+                .take(6)
+                .map(|c| {
+                    format!(
+                        "{} {:.3}–{:.3} s: predicted {} → yours {}{}",
+                        c["kind"].as_str().unwrap_or_default(),
+                        c["start"].as_f64().unwrap_or(0.0),
+                        c["end"].as_f64().unwrap_or(0.0),
+                        c["predicted"].as_str().unwrap_or_default(),
+                        c["accepted"].as_str().unwrap_or_default(),
+                        if c["locked"] == true { " (locked)" } else { "" }
+                    )
+                })
+                .collect();
+            format!("{} correction(s): {}", changes.len(), parts.join("; "))
+        };
+        Ok(json!({
+            "summary": summary,
+            "source": self.music_source(&id, &a),
+            "range": [r0, r1],
+            "coverage": { "missing": missing },
+            "changes": changes,
+            "unchanged": unchanged,
+            "conflicts": review["conflicts"],
+            "warnings": warnings,
+        }))
+    }
+
+    /// `correct_music`: validate one edit against the opened analysis
+    /// and the project's corrections, then write it in ONE commit.
+    fn correct_music(
+        &mut self,
+        analysis: &str,
+        e: &MusicEdit,
+        origin: &Origin,
+    ) -> Result<Value, CoreError> {
+        let (a, _) = self.music_analyses.get(analysis).cloned().ok_or_else(|| {
+            CoreError::new(
+                "invalid_args",
+                format!("unknown analysis \"{analysis}\"; open one with open_music_analysis or analyze_music first"),
+            )
+        })?;
+        let project = self.core.project();
+        if e.op == "view" {
+            return Ok(review_json(&a, &project.music_corrections));
+        }
+        const OPS: &str = "view, relabel, split, merge, move, lock, unlock, revert, keep";
+        let item_id = e.item.ok_or_else(|| {
+            CoreError::new("invalid_args", format!("op \"{}\" needs `item`", e.op))
+        })?;
+        let mine: Vec<&MusicCorrection> = project
+            .music_corrections
+            .iter()
+            .filter(|c| c.recording == a.sha256)
+            .collect();
+        let mut found = None;
+        let mut valid = Vec::new();
+        for kind in ["chord", "section"] {
+            let corr: Vec<&MusicCorrection> =
+                mine.iter().copied().filter(|c| c.kind == kind).collect();
+            let (items, conflicts) = music_review::review_items(kind, &a.predictions(kind), &corr);
+            if e.op == "revert" && conflicts.iter().any(|c| c == item_id) {
+                self.core.commit_music_corrections(
+                    "Drop conflicting correction",
+                    &[item_id.to_string()],
+                    &[],
+                    origin,
+                )?;
+                return Ok(review_json(&a, &self.core.project().music_corrections));
+            }
+            if let Some(i) = items.iter().position(|it| it.id == item_id) {
+                found = Some((kind, items, i));
+                break;
+            }
+            valid.extend(items.iter().take(40).map(|it| it.id.clone()));
+        }
+        let (kind, items, i) = found.ok_or_else(|| {
+            CoreError::new(
+                "invalid_args",
+                format!("no item \"{item_id}\" in this analysis; valid ids include {} (op view lists all)", valid.join(", ")),
+            )
+        })?;
+        let it = &items[i];
+        if !matches!(
+            e.op,
+            "view" | "relabel" | "split" | "merge" | "move" | "lock" | "unlock" | "revert" | "keep"
+        ) {
+            return Err(CoreError::new(
+                "invalid_args",
+                format!("unknown op \"{}\"; use one of {OPS}", e.op),
+            ));
+        }
+        if it.locked && e.op != "unlock" {
+            return Err(CoreError::new(
+                "invalid_args",
+                format!("\"{item_id}\" is locked; unlock it first (op \"unlock\")"),
+            ));
+        }
+        let (lo, hi) = (a.start_us, a.end_us);
+        let us = |name: &str, s: Option<f64>| -> Result<u64, CoreError> {
+            let s = s.ok_or_else(|| {
+                CoreError::new("invalid_args", format!("op \"{}\" needs `{name}`", e.op))
+            })?;
+            let v = (s * 1e6).round();
+            if !v.is_finite() || v < lo as f64 || v > hi as f64 {
+                return Err(CoreError::new(
+                    "invalid_args",
+                    format!(
+                        "`{name}` must be within the analysis, {:.3}–{:.3} s",
+                        lo as f64 / 1e6,
+                        hi as f64 / 1e6
+                    ),
+                ));
+            }
+            Ok(v as u64)
+        };
+        let own = if it.corrected {
+            it.id.clone()
+        } else {
+            String::new()
+        };
+        let row = |id: String, s: u64, end: u64, label: &str, predicted: &str, locked: bool| {
+            MusicCorrection {
+                id,
+                recording: a.sha256.clone(),
+                kind: kind.to_string(),
+                start_us: s,
+                end_us: end,
+                label: label.to_string(),
+                predicted: predicted.chars().take(128).collect(),
+                locked,
+            }
+        };
+        let (remove, upsert, msg): (Vec<String>, Vec<MusicCorrection>, &str) = match e.op {
+            "relabel" => {
+                let l = e.label.map(str::trim).unwrap_or_default();
+                let ok = if kind == "chord" {
+                    music_review::chord_label_ok(l)
+                } else {
+                    !l.is_empty() && l.chars().count() <= 32
+                };
+                if !ok {
+                    return Err(CoreError::new(
+                        "invalid_args",
+                        if kind == "chord" {
+                            "`label` must be a chord like \"Db\", \"Ebm\", \"Gb6\", \"C#:maj6\", or \"N\" (no chord)"
+                        } else {
+                            "`label` must be a section name of 1–32 characters"
+                        },
+                    ));
+                }
+                (
+                    vec![],
+                    vec![row(own, it.start_us, it.end_us, l, &it.predicted, false)],
+                    "Relabel",
+                )
+            }
+            "lock" | "unlock" => (
+                vec![],
+                vec![row(
+                    own,
+                    it.start_us,
+                    it.end_us,
+                    &it.label,
+                    &it.predicted,
+                    e.op == "lock",
+                )],
+                if e.op == "lock" { "Lock" } else { "Unlock" },
+            ),
+            "revert" if it.corrected => (vec![it.id.clone()], vec![], "Use prediction for"),
+            "keep" if it.proposal.is_some() => (
+                vec![],
+                vec![row(
+                    own,
+                    it.start_us,
+                    it.end_us,
+                    &it.label,
+                    it.proposal.as_deref().unwrap_or_default(),
+                    false,
+                )],
+                "Keep corrected",
+            ),
+            "revert" | "keep" => {
+                return Err(CoreError::new(
+                    "invalid_args",
+                    format!(
+                        "\"{item_id}\" has no correction{} to act on",
+                        if e.op == "keep" { " proposal" } else { "" }
+                    ),
+                ))
+            }
+            "split" => {
+                let at = us("at_sec", e.at_sec)?;
+                if at <= it.start_us || at >= it.end_us {
+                    return Err(CoreError::new(
+                        "invalid_args",
+                        format!(
+                            "`at_sec` must be inside the item, {:.3}–{:.3} s",
+                            it.start_us as f64 / 1e6,
+                            it.end_us as f64 / 1e6
+                        ),
+                    ));
+                }
+                (
+                    vec![],
+                    vec![
+                        row(own, it.start_us, at, &it.label, &it.predicted, false),
+                        row(
+                            String::new(),
+                            at,
+                            it.end_us,
+                            &it.label,
+                            &it.predicted,
+                            false,
+                        ),
+                    ],
+                    "Split",
+                )
+            }
+            "merge" => {
+                let next = items.get(i + 1).ok_or_else(|| {
+                    CoreError::new(
+                        "invalid_args",
+                        "this is the last item; merge joins an item with the next one",
+                    )
+                })?;
+                if next.locked {
+                    return Err(CoreError::new(
+                        "invalid_args",
+                        format!("the next item \"{}\" is locked; unlock it first", next.id),
+                    ));
+                }
+                let predicted = if next.predicted == it.predicted {
+                    it.predicted.clone()
+                } else {
+                    format!("{} + {}", it.predicted, next.predicted)
+                };
+                let remove = if next.corrected {
+                    vec![next.id.clone()]
+                } else {
+                    vec![]
+                };
+                (
+                    remove,
+                    vec![row(
+                        own,
+                        it.start_us,
+                        next.end_us,
+                        &it.label,
+                        &predicted,
+                        false,
+                    )],
+                    "Merge",
+                )
+            }
+            _ => {
+                let s = if e.start_sec.is_some() {
+                    us("start_sec", e.start_sec)?
+                } else {
+                    it.start_us
+                };
+                let end = if e.end_sec.is_some() {
+                    us("end_sec", e.end_sec)?
+                } else {
+                    it.end_us
+                };
+                if end <= s {
+                    return Err(CoreError::new(
+                        "invalid_args",
+                        "`end_sec` must be after `start_sec`",
+                    ));
+                }
+                if let Some(o) = items
+                    .iter()
+                    .find(|o| o.corrected && o.id != it.id && o.start_us < end && o.end_us > s)
+                {
+                    return Err(CoreError::new(
+                        "invalid_args",
+                        format!(
+                            "that overlaps your correction \"{}\" at {:.3}–{:.3} s; move or revert it first",
+                            o.id,
+                            o.start_us as f64 / 1e6,
+                            o.end_us as f64 / 1e6
+                        ),
+                    ));
+                }
+                (
+                    vec![],
+                    vec![row(own, s, end, &it.label, &it.predicted, false)],
+                    "Move",
+                )
+            }
+        };
+        let ids = self.core.commit_music_corrections(
+            &format!("{msg} {kind}"),
+            &remove,
+            &upsert,
+            origin,
+        )?;
+        let mut v = review_json(&a, &self.core.project().music_corrections);
+        v["ids"] = json!(ids);
+        Ok(v)
+    }
+
+    /// `apply_music_analysis` lane "sections": the predicted section
+    /// starts inside the range as ruler sections, ONE undo step (inside
+    /// the caller's group when one is open). Repeated labels stay
+    /// separate sections.
+    fn apply_music_sections(
+        &mut self,
+        analysis: &str,
+        clip: &str,
+        range: Option<SecRange>,
+        origin: &Origin,
+    ) -> Result<Value, CoreError> {
+        let (a, hash) = self.music_analyses.get(analysis).cloned().ok_or_else(|| {
+            CoreError::new("invalid_args", format!("unknown analysis \"{analysis}\""))
+        })?;
+        let p = music_review::clip_placement(&self.core.project(), &hash, clip)?;
+        let (w0, w1) = p.window_us();
+        let lo = (a.start_us as f64).max(w0);
+        let hi = (a.end_us as f64).min(w1);
+        let (r0, r1) = range.map_or((lo, hi), |r| (r.start_sec * 1e6, r.end_sec * 1e6));
+        let project = self.core.project();
+        let corr: Vec<&MusicCorrection> = project
+            .music_corrections
+            .iter()
+            .filter(|c| c.recording == a.sha256 && c.kind == "section")
+            .collect();
+        let (items, _) = music_review::review_items("section", &a.predictions("section"), &corr);
+        let mut spans = Vec::new();
+        for it in &items {
+            let label = &it.label;
+            let (s, e) = (
+                (it.start_us as f64).max(r0).max(lo),
+                (it.end_us as f64).min(r1).min(hi),
+            );
+            if e > s {
+                let (ts, te) = (p.tick_of(s).max(0) as u64, p.tick_of(e).max(0) as u64);
+                if te > ts {
+                    let mut name = label.clone();
+                    if let Some(f) = name.get_mut(0..1) {
+                        f.make_ascii_uppercase();
+                    }
+                    spans.push((name, ts, te));
+                }
+            }
+        }
+        if spans.is_empty() {
+            return Err(CoreError::new(
+                "invalid_args",
+                "no predicted sections in that range",
+            ));
+        }
+        let own_tx = !self.core.has_open_tx();
+        if own_tx {
+            self.core.dispatch(
+                Command::BeginTx {
+                    label: "Apply sections".into(),
+                },
+                origin.clone(),
+            )?;
+        }
+        let mut ids = Vec::new();
+        let mut result = Ok(());
+        for (name, start, end) in &spans {
+            match self.core.dispatch(
+                Command::AddSection {
+                    name: name.clone(),
+                    start: *start,
+                    end: *end,
+                },
+                origin.clone(),
+            ) {
+                Ok(ok) => ids.push(ok.value["section_id"].clone()),
+                Err(e) => {
+                    result = Err(e);
+                    break;
+                }
+            }
+        }
+        if own_tx {
+            self.core.dispatch(Command::EndTx {}, origin.clone())?;
+        }
+        result?;
+        Ok(json!({ "sections": ids.len(), "section_ids": ids }))
+    }
+
+    /// `preview_music_analysis`: set or clear the engine-only preview.
+    fn preview_music_analysis(
+        &mut self,
+        analysis: Option<&str>,
+        clip: Option<&str>,
+        mode: Option<&str>,
+    ) -> Result<Value, CoreError> {
+        let Some(aid) = analysis else {
+            self.music_preview = None;
+            return Ok(json!({ "previewing": null }));
+        };
+        let Some((a, hash)) = self.music_analyses.get(aid) else {
+            let mut ids: Vec<&String> = self.music_analyses.keys().collect();
+            ids.sort();
+            return Err(CoreError::new(
+                "invalid_args",
+                format!("unknown analysis \"{aid}\"; open ones: {ids:?} (the user opens one with Music review → Open saved analysis)"),
+            ));
+        };
+        let mode = match mode.unwrap_or("both") {
+            "original" => PreviewMode::Original,
+            "melody" => PreviewMode::Melody,
+            "both" => PreviewMode::Both,
+            m => {
+                return Err(CoreError::new(
+                    "invalid_args",
+                    format!("mode \"{m}\" is not one of \"original\", \"melody\", \"both\""),
+                ))
+            }
+        };
+        let clip = clip.ok_or_else(|| {
+            CoreError::new(
+                "invalid_args",
+                "pass `clip`: the audio clip id the analysis was opened for",
+            )
+        })?;
+        let placement = music_review::clip_placement(&self.core.project(), hash, clip)?;
+        let notes = music_review::place_notes(a, Lane::Vocal, &placement).len();
+        self.music_preview = Some((aid.to_string(), clip.to_string(), mode));
+        Ok(json!({ "previewing": aid, "mode": mode, "notes": notes }))
+    }
+}
+
+/// SHA-256 hex of a file, streamed.
+fn sha256_file(path: &Path) -> Result<String, CoreError> {
+    use sha2::{Digest, Sha256};
+    let mut f = std::fs::File::open(path).map_err(|e| {
+        CoreError::new(
+            "io",
+            format!("the clip's recording is missing on this machine: {e}"),
+        )
+    })?;
+    let mut h = Sha256::new();
+    std::io::copy(&mut f, &mut h)
+        .map_err(|e| CoreError::new("io", format!("cannot read the recording: {e}")))?;
+    Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
 
 impl Drop for Dispatcher {
@@ -5592,6 +6982,12 @@ mod tests {
                 "cancel_job",
                 "hum_to_notes",
                 "transcribe_audio",
+                "open_music_analysis",
+                "preview_music_analysis",
+                "correct_music",
+                "apply_music_analysis",
+                "analyze_music",
+                "set_music_worker",
                 "beatbox_to_pattern",
                 "preview_sample",
                 "audition_note",
@@ -5638,6 +7034,8 @@ mod tests {
                 "view_spectrogram",
                 "ml_status",
                 "job_status",
+                "get_musical_context",
+                "compare_music",
                 "list_peers",
                 "get_mcp_server",
                 "describe_tool",
@@ -5848,6 +7246,1013 @@ mod tests {
             b.extend_from_slice(&s.to_le_bytes());
         }
         std::fs::write(path, b).unwrap();
+    }
+
+    /// Music review: a user opens a saved analysis for a silent clip,
+    /// `both` makes the engine play the predicted melody (no doc write),
+    /// `original` drops it again, agents and other recordings are refused.
+    #[test]
+    fn music_review_preview_plays_without_touching_the_doc() {
+        use sha2::{Digest, Sha256};
+        let dir = tempfile::TempDir::new().unwrap();
+        let wav = dir.path().join("silence.wav");
+        write_wav16(&wav, 48_000, &vec![0i16; 48_000 * 4]); // 4 s silence
+        let sha: String = Sha256::digest(std::fs::read(&wav).unwrap())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let analysis = |sha: &str| {
+            json!({
+                "notes": [
+                    {"start": 0, "end": 500_000, "pitch": 69, "track": 0},
+                    {"start": 500_000, "end": 1_000_000, "pitch": 69, "track": 0}
+                ],
+                "chords": [], "beats": [], "bars": [], "events": [],
+                "start_us": 0, "end_us": 2_000_000,
+                "region": {"sha256": sha, "start_frame": 0, "end_frame": 96_000, "rate": 48_000}
+            })
+            .to_string()
+        };
+        let good = dir.path().join("good.json");
+        std::fs::write(&good, analysis(&sha)).unwrap();
+        let other = dir.path().join("other.json");
+        std::fs::write(&other, analysis(&"0".repeat(64))).unwrap();
+
+        let (handle, mut renderer) = rdaw_engine::channel(48_000);
+        let mut d = Dispatcher::new(Core::new(), None, OriginKind::User);
+        d.attach_engine(handle, 48_000);
+        let audio_id = d
+            .call("import_audio", json!({"path": wav.to_string_lossy()}))
+            .unwrap()
+            .value["audio_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let track = d.call("add_track", json!({"kind": "audio"})).unwrap().value["track_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let clip = d
+            .call(
+                "add_audio_clip",
+                json!({"track": track, "audio": audio_id, "start": 0}),
+            )
+            .unwrap()
+            .value["clip_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let history = d.core.doc().history().len();
+
+        let err = d
+            .call(
+                "open_music_analysis",
+                json!({"path": other.to_string_lossy(), "clip": clip}),
+            )
+            .unwrap_err();
+        assert_eq!(err.code, "recording_mismatch");
+        let opened = d
+            .call(
+                "open_music_analysis",
+                json!({"path": good.to_string_lossy(), "clip": clip}),
+            )
+            .unwrap()
+            .value;
+        assert_eq!(opened["vocal_notes"], 2);
+        assert_eq!(opened["notes"][1][0], 0.5);
+        let id = opened["analysis_id"].as_str().unwrap().to_string();
+
+        let r = d
+            .call(
+                "preview_music_analysis",
+                json!({"analysis": id, "clip": clip, "mode": "both"}),
+            )
+            .unwrap();
+        assert_eq!(r.value["notes"], 2);
+        assert!(!r.changed);
+        d.call("play", json!({})).unwrap();
+        let block = |r: &mut AudioRenderer, frames: usize| {
+            let mut buf = vec![0.0f32; 2 * frames];
+            r.render(&mut buf, 2);
+            buf.iter().fold(0.0f32, |m, s| m.max(s.abs()))
+        };
+        // The repeated attack: both halves of the first second sound.
+        let first = block(&mut renderer, 12_000);
+        let _ = block(&mut renderer, 12_000);
+        let second = block(&mut renderer, 12_000);
+        assert!(
+            first > 0.01 && second > 0.01,
+            "preview melody sounds: {first} {second}"
+        );
+
+        // Original: the preview track is gone; after a release tail, silence.
+        d.call(
+            "preview_music_analysis",
+            json!({"analysis": id, "clip": clip, "mode": "original"}),
+        )
+        .unwrap();
+        let mut levels = Vec::new();
+        for _ in 0..20 {
+            levels.push(block(&mut renderer, 4_800));
+        }
+        let quiet = *levels.last().unwrap();
+        assert!(quiet < 1e-4, "no stuck preview voices: {quiet}");
+
+        // Nothing landed in the doc.
+        assert_eq!(d.core.doc().history().len(), history);
+        assert!(d
+            .core
+            .project()
+            .tracks
+            .iter()
+            .all(|t| t.id != music_review::MUSIC_PREVIEW_TRACK_ID));
+
+        // Apply: one undo step lands exact, unquantized notes; repeated
+        // attacks stay separate; the empty lane is refused.
+        let inst = d
+            .call(
+                "add_track",
+                json!({"kind": "instrument", "instrument_preset": "gm_000"}),
+            )
+            .unwrap()
+            .value["track_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let err = d
+            .call(
+                "apply_music_analysis",
+                json!({"track": inst, "analysis": id, "clip": clip, "lane": "instrumental"}),
+            )
+            .unwrap_err();
+        assert!(
+            err.message.contains("no notes in that lane"),
+            "{}",
+            err.message
+        );
+        let before_apply = d.core.doc().history().len();
+        let applied = d
+            .call(
+                "apply_music_analysis",
+                json!({"track": inst, "analysis": id, "clip": clip}),
+            )
+            .unwrap();
+        assert!(applied.changed);
+        assert_eq!(applied.value["notes"], 2);
+        let project = d.core.project();
+        let pat = &project.patterns[applied.value["pattern_id"].as_str().unwrap()];
+        let mut starts: Vec<(u64, u64)> = pat.notes.iter().map(|n| (n.start, n.len)).collect();
+        starts.sort_unstable();
+        // 0.5 s at the default 90 BPM = 720 ticks; the clip sits at tick 0.
+        assert_eq!(starts, vec![(0, 720), (720, 720)]);
+        assert_eq!(d.core.doc().history().len(), before_apply + 1);
+        d.call("undo", json!({})).unwrap();
+        assert!(!d
+            .core
+            .project()
+            .patterns
+            .contains_key(applied.value["pattern_id"].as_str().unwrap()));
+
+        // Agents cannot open files.
+        let mut agent = Dispatcher::new(Core::new(), None, OriginKind::Agent);
+        let err = agent
+            .call(
+                "open_music_analysis",
+                json!({"path": good.to_string_lossy(), "clip": clip}),
+            )
+            .unwrap_err();
+        assert!(
+            err.message.contains("Open saved analysis"),
+            "{}",
+            err.message
+        );
+    }
+
+    /// Renders 1 s of the music-review "melody" preview of `notes`
+    /// (start_us, end_us) at pitch 69 over a silent clip.
+    fn render_melody_preview(notes: &[(u64, u64)]) -> Vec<f32> {
+        use sha2::{Digest, Sha256};
+        let dir = tempfile::TempDir::new().unwrap();
+        let wav = dir.path().join("silence.wav");
+        write_wav16(&wav, 48_000, &vec![0i16; 48_000 * 2]);
+        let sha: String = Sha256::digest(std::fs::read(&wav).unwrap())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let json_notes: Vec<Value> = notes
+            .iter()
+            .map(|(s, e)| json!({"start": s, "end": e, "pitch": 69, "track": 0}))
+            .collect();
+        let path = dir.path().join("a.json");
+        std::fs::write(
+            &path,
+            json!({"notes": json_notes, "start_us": 0, "end_us": 2_000_000,
+                "region": {"sha256": sha, "start_frame": 0, "end_frame": 96_000, "rate": 48_000}})
+            .to_string(),
+        )
+        .unwrap();
+        let (handle, mut renderer) = rdaw_engine::channel(48_000);
+        let mut d = Dispatcher::new(Core::new(), None, OriginKind::User);
+        d.attach_engine(handle, 48_000);
+        let audio = d
+            .call("import_audio", json!({"path": wav.to_string_lossy()}))
+            .unwrap()
+            .value["audio_id"]
+            .clone();
+        let track =
+            d.call("add_track", json!({"kind": "audio"})).unwrap().value["track_id"].clone();
+        let clip = d
+            .call(
+                "add_audio_clip",
+                json!({"track": track, "audio": audio, "start": 0}),
+            )
+            .unwrap()
+            .value["clip_id"]
+            .clone();
+        let id = d
+            .call(
+                "open_music_analysis",
+                json!({"path": path.to_string_lossy(), "clip": clip}),
+            )
+            .unwrap()
+            .value["analysis_id"]
+            .clone();
+        d.call(
+            "preview_music_analysis",
+            json!({"analysis": id, "clip": clip, "mode": "melody"}),
+        )
+        .unwrap();
+        d.call("play", json!({})).unwrap();
+        let mut out = vec![0.0f32; 2 * 48_000];
+        for chunk in out.chunks_mut(2 * 1_024) {
+            renderer.render(chunk, 2);
+        }
+        out
+    }
+
+    /// Two touching same-pitch notes re-strike: the second onset adds
+    /// energy a single (released) note does not have — never joined.
+    #[test]
+    fn music_review_repeated_pitch_re_attacks() {
+        let energy = |b: &[f32], from: f64, to: f64| -> f32 {
+            b[(from * 48_000.0) as usize * 2..(to * 48_000.0) as usize * 2]
+                .iter()
+                .map(|s| s * s)
+                .sum()
+        };
+        let both = render_melody_preview(&[(0, 500_000), (500_000, 1_000_000)]);
+        let first = render_melody_preview(&[(0, 500_000)]);
+        let (e2, e1) = (energy(&both, 0.5, 0.9), energy(&first, 0.5, 0.9));
+        assert!(
+            e2 > 4.0 * e1.max(1e-9),
+            "the repeat re-attacks: {e2} vs released {e1}"
+        );
+    }
+
+    /// Live analysis through the real worker protocol with the simulated
+    /// provider (needs python3 on PATH; skipped otherwise): job → result,
+    /// repeat → cache hit without a job, cancel, silence, setup refusals.
+    #[test]
+    fn music_review_simulated_worker_round_trip() {
+        let Some(python) = ["/usr/bin/python3", "/usr/local/bin/python3"]
+            .into_iter()
+            .map(PathBuf::from)
+            .find(|p| p.is_file())
+        else {
+            return;
+        };
+        let dir = tempfile::TempDir::new().unwrap();
+        let wav = dir.path().join("tone.wav");
+        // 2 s tone then 2 s silence at 48 kHz.
+        let mut s: Vec<i16> = (0..96_000)
+            .map(|i| ((i as f32 * 0.0575).sin() * 12_000.0) as i16)
+            .collect();
+        s.extend(std::iter::repeat_n(0i16, 96_000));
+        write_wav16(&wav, 48_000, &s);
+        let mut d = Dispatcher::new(Core::new(), None, OriginKind::User);
+        d.set_music_dir(dir.path().join("music"));
+        let audio = d
+            .call("import_audio", json!({"path": wav.to_string_lossy()}))
+            .unwrap()
+            .value["audio_id"]
+            .clone();
+        let track =
+            d.call("add_track", json!({"kind": "audio"})).unwrap().value["track_id"].clone();
+        let clip = d
+            .call(
+                "add_audio_clip",
+                json!({"track": track, "audio": audio, "start": 0}),
+            )
+            .unwrap()
+            .value["clip_id"]
+            .clone();
+
+        let e = d.call("analyze_music", json!({"clip": clip})).unwrap_err();
+        assert_eq!(e.code, "worker_not_ready");
+        let mut agent = Dispatcher::new(Core::new(), None, OriginKind::Agent);
+        assert!(agent
+            .call("set_music_worker", json!({"simulate": true}))
+            .is_err());
+        assert_eq!(
+            agent.call("set_music_worker", json!({})).unwrap().value["ready"],
+            false
+        );
+        let st = d
+            .call(
+                "set_music_worker",
+                json!({"python": python.to_string_lossy(), "simulate": true}),
+            )
+            .unwrap()
+            .value;
+        assert_eq!(st["ready"], true, "{st}");
+
+        let poll = |d: &mut Dispatcher, id: &Value| -> Value {
+            for _ in 0..300 {
+                let v = d.call("job_status", json!({"job_id": id})).unwrap().value;
+                if v["state"] != "running" {
+                    return v;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            panic!("job never finished");
+        };
+        let range = json!({"start_sec": 0.0, "end_sec": 2.0});
+        let job = d
+            .call("analyze_music", json!({"clip": clip, "range": range}))
+            .unwrap()
+            .value;
+        let done = poll(&mut d, &job["job_id"]);
+        assert_eq!(done["state"], "done", "{done}");
+        assert_eq!(done["analysis"]["provider"], "simulated");
+        assert!(done["analysis"]["vocal_notes"].as_u64().unwrap() > 0);
+        assert!(done["timing"]["total_s"].as_f64().is_some());
+        // Repeat: from the cache, no job.
+        let again = d
+            .call("analyze_music", json!({"clip": clip, "range": range}))
+            .unwrap()
+            .value;
+        assert_eq!(again["cached"], true, "{again}");
+        assert!(again.get("job_id").is_none());
+        // The cached analysis previews like a saved one.
+        d.call(
+            "preview_music_analysis",
+            json!({"analysis": again["analysis_id"], "clip": clip}),
+        )
+        .unwrap();
+        // Run again bypasses the cache; cancel drops it.
+        let job = d
+            .call(
+                "analyze_music",
+                json!({"clip": clip, "range": range, "run_again": true}),
+            )
+            .unwrap()
+            .value;
+        let c = d
+            .call("cancel_job", json!({"job_id": job["job_id"]}))
+            .unwrap()
+            .value;
+        assert_eq!(c["state"], "cancelled");
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert_eq!(
+            d.call("job_status", json!({"job_id": job["job_id"]}))
+                .unwrap()
+                .value["state"],
+            "cancelled"
+        );
+        // Silence fails visibly.
+        let job = d
+            .call(
+                "analyze_music",
+                json!({"clip": clip, "range": {"start_sec": 2.5, "end_sec": 3.5}}),
+            )
+            .unwrap()
+            .value;
+        let failed = poll(&mut d, &job["job_id"]);
+        assert_eq!(failed["state"], "failed");
+        assert!(
+            failed["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("silent"),
+            "{failed}"
+        );
+        // Job dirs are cleaned up.
+        let jobs = dir.path().join("music").join("jobs");
+        // A cancelled job's thread removes its dir right after the kill.
+        let gone = (0..100).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            std::fs::read_dir(&jobs).map(|r| r.count()).unwrap_or(0) == 0
+        });
+        assert!(gone, "job dirs left behind");
+    }
+
+    /// Chords land as generated block chords; sections land on the ruler
+    /// in ONE undo step, a repeated label stays its own section; the
+    /// project tempo never changes.
+    #[test]
+    fn music_review_applies_chords_and_sections() {
+        use sha2::{Digest, Sha256};
+        let dir = tempfile::TempDir::new().unwrap();
+        let wav = dir.path().join("silence.wav");
+        write_wav16(&wav, 48_000, &vec![0i16; 48_000 * 4]);
+        let sha: String = Sha256::digest(std::fs::read(&wav).unwrap())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let path = dir.path().join("a.json");
+        std::fs::write(
+            &path,
+            json!({
+                "notes": [{"start": 0, "end": 500_000, "pitch": 69, "track": 0}],
+                "chords": [[0, 1_000_000, "D#:min"], [1_000_000, 2_000_000, "N"], [2_000_000, 3_000_000, "C#:maj6"]],
+                "bars": [0, 2_000_000],
+                "events": [
+                    {"us": 0, "key": "Eb:minor", "structure": "verse"},
+                    {"us": 1_000_000, "structure": "verse"},
+                    {"us": 2_000_000, "structure": "chorus"}
+                ],
+                "start_us": 0, "end_us": 3_000_000,
+                "region": {"sha256": sha, "start_frame": 0, "end_frame": 144_000, "rate": 48_000}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mut d = Dispatcher::new(Core::new(), None, OriginKind::User);
+        let audio = d
+            .call("import_audio", json!({"path": wav.to_string_lossy()}))
+            .unwrap()
+            .value["audio_id"]
+            .clone();
+        let track =
+            d.call("add_track", json!({"kind": "audio"})).unwrap().value["track_id"].clone();
+        let clip = d
+            .call(
+                "add_audio_clip",
+                json!({"track": track, "audio": audio, "start": 0}),
+            )
+            .unwrap()
+            .value["clip_id"]
+            .clone();
+        let opened = d
+            .call(
+                "open_music_analysis",
+                json!({"path": path.to_string_lossy(), "clip": clip}),
+            )
+            .unwrap()
+            .value;
+        let h = &opened["harmony"];
+        assert_eq!(h["key"], "E♭ minor");
+        assert_eq!(h["chords"][0][2], "D#:min");
+        assert_eq!(h["chords"][0][3], "E♭m");
+        assert_eq!(h["chords"][1][3], "no chord");
+        assert_eq!(h["sections"].as_array().unwrap().len(), 3);
+        let id = opened["analysis_id"].clone();
+        let tempo = d.core.project().tempo_bpm;
+
+        let inst = d
+            .call(
+                "add_track",
+                json!({"kind": "instrument", "instrument_preset": "gm_000"}),
+            )
+            .unwrap()
+            .value["track_id"]
+            .clone();
+        let r = d
+            .call(
+                "apply_music_analysis",
+                json!({"track": inst, "analysis": id, "clip": clip, "lane": "chords"}),
+            )
+            .unwrap();
+        // E♭m triad + D♭6 four notes; "N" plays nothing.
+        assert_eq!(r.value["notes"], 7);
+
+        let r = d
+            .call(
+                "apply_music_analysis",
+                json!({"analysis": id, "clip": clip, "lane": "sections"}),
+            )
+            .unwrap();
+        assert_eq!(r.value["sections"], 3);
+        let names: Vec<String> = d
+            .core
+            .project()
+            .sections
+            .iter()
+            .map(|s| s.name.clone())
+            .collect();
+        assert_eq!(names, ["Verse", "Verse", "Chorus"]);
+        // One undo step takes all three back.
+        d.call("undo", json!({})).unwrap();
+        assert!(d.core.project().sections.is_empty());
+        assert_eq!(d.core.project().tempo_bpm, tempo);
+        let e = d
+            .call(
+                "apply_music_analysis",
+                json!({"analysis": id, "clip": clip}),
+            )
+            .unwrap_err();
+        assert!(e.message.contains("track"), "{}", e.message);
+    }
+
+    /// Card 07: correct once and keep it. Relabel + lock a chord, rename
+    /// a section, reopen the analysis ("run again"): the corrections stay,
+    /// the original prediction stays visible; one undo/redo step each;
+    /// they survive save/reopen, live per branch, and concurrent edits on
+    /// the same chord surface as a conflict instead of a silent overwrite.
+    #[test]
+    fn music_review_corrections_survive_and_never_get_replaced() {
+        use sha2::{Digest, Sha256};
+        let dir = tempfile::TempDir::new().unwrap();
+        let wav = dir.path().join("silence.wav");
+        write_wav16(&wav, 48_000, &vec![0i16; 48_000 * 4]);
+        let sha: String = Sha256::digest(std::fs::read(&wav).unwrap())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let path = dir.path().join("a.json");
+        std::fs::write(
+            &path,
+            json!({
+                "notes": [{"start": 0, "end": 500_000, "pitch": 69, "track": 0}],
+                "chords": [[0, 1_000_000, "D#:min"], [1_000_000, 2_000_000, "C#:maj6"], [2_000_000, 3_000_000, "B:maj6"]],
+                "events": [{"us": 0, "key": "Eb:minor", "structure": "verse"}, {"us": 2_000_000, "structure": "chorus"}],
+                "start_us": 0, "end_us": 3_000_000,
+                "region": {"sha256": sha, "start_frame": 0, "end_frame": 144_000, "rate": 48_000}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let setup = |d: &mut Dispatcher| -> (Value, Value) {
+            let audio = d
+                .call("import_audio", json!({"path": wav.to_string_lossy()}))
+                .unwrap()
+                .value["audio_id"]
+                .clone();
+            let track =
+                d.call("add_track", json!({"kind": "audio"})).unwrap().value["track_id"].clone();
+            let clip = d
+                .call(
+                    "add_audio_clip",
+                    json!({"track": track, "audio": audio, "start": 0}),
+                )
+                .unwrap()
+                .value["clip_id"]
+                .clone();
+            let id = d
+                .call(
+                    "open_music_analysis",
+                    json!({"path": path.to_string_lossy(), "clip": clip}),
+                )
+                .unwrap()
+                .value["analysis_id"]
+                .clone();
+            (clip, id)
+        };
+        let fix = |d: &mut Dispatcher, args: Value| d.call("correct_music", args);
+        let mut d = Dispatcher::new(Core::new(), None, OriginKind::User);
+        let (clip, id) = setup(&mut d);
+        let v = fix(&mut d, json!({"analysis": id, "op": "view"})).unwrap();
+        assert!(!v.changed);
+        assert_eq!(v.value["chords"][1]["display"], "D♭6");
+
+        fix(
+            &mut d,
+            json!({"analysis": id, "op": "relabel", "item": "pc1", "label": "Db"}),
+        )
+        .unwrap();
+        let r = fix(&mut d, json!({"analysis": id, "op": "view"}))
+            .unwrap()
+            .value;
+        let cid = r["chords"][1]["id"].as_str().unwrap().to_string();
+        fix(&mut d, json!({"analysis": id, "op": "lock", "item": cid})).unwrap();
+        fix(
+            &mut d,
+            json!({"analysis": id, "op": "relabel", "item": "ps0", "label": "Verse 1"}),
+        )
+        .unwrap();
+        let e = fix(
+            &mut d,
+            json!({"analysis": id, "op": "relabel", "item": cid, "label": "E"}),
+        )
+        .unwrap_err();
+        assert!(e.message.contains("locked"), "{}", e.message);
+        let e = fix(
+            &mut d,
+            json!({"analysis": id, "op": "relabel", "item": "nope", "label": "E"}),
+        )
+        .unwrap_err();
+        assert!(e.message.contains("pc0"), "{}", e.message);
+        let e = fix(
+            &mut d,
+            json!({"analysis": id, "op": "relabel", "item": "pc0", "label": "H7"}),
+        )
+        .unwrap_err();
+        assert!(e.message.contains("Db"), "{}", e.message);
+
+        // "Run again": a fresh analysis of the same recording.
+        let id2 = d
+            .call(
+                "open_music_analysis",
+                json!({"path": path.to_string_lossy(), "clip": clip}),
+            )
+            .unwrap()
+            .value["analysis_id"]
+            .clone();
+        let r = fix(&mut d, json!({"analysis": id2, "op": "view"}))
+            .unwrap()
+            .value;
+        let ch = &r["chords"][1];
+        assert_eq!(
+            (ch["display"].as_str(), ch["predicted_display"].as_str()),
+            (Some("D♭"), Some("D♭6"))
+        );
+        assert_eq!(
+            (ch["locked"].as_bool(), ch["corrected"].as_bool()),
+            (Some(true), Some(true))
+        );
+        assert_eq!(r["sections"][0]["label"], "Verse 1");
+        assert_eq!(r["sections"][0]["predicted"], "verse");
+        // Applied chords use the correction: D♭ triad, not D♭6.
+        let inst = d
+            .call(
+                "add_track",
+                json!({"kind": "instrument", "instrument_preset": "gm_000"}),
+            )
+            .unwrap()
+            .value["track_id"]
+            .clone();
+        let applied = d
+            .call(
+                "apply_music_analysis",
+                json!({"track": inst, "analysis": id2, "clip": clip, "lane": "chords"}),
+            )
+            .unwrap();
+        assert_eq!(applied.value["notes"], 10);
+        d.call("undo", json!({})).unwrap();
+        d.call("undo", json!({})).unwrap();
+        assert!(d
+            .core
+            .project()
+            .tracks
+            .iter()
+            .all(|t| t.id != inst.as_str().unwrap()));
+
+        // One undo step per edit, and redo brings it back.
+        d.call("undo", json!({})).unwrap();
+        let r = fix(&mut d, json!({"analysis": id2, "op": "view"}))
+            .unwrap()
+            .value;
+        assert_eq!(r["sections"][0]["label"], "verse");
+        d.call("redo", json!({})).unwrap();
+        let r = fix(&mut d, json!({"analysis": id2, "op": "view"}))
+            .unwrap()
+            .value;
+        assert_eq!(r["sections"][0]["label"], "Verse 1");
+
+        // Save, then reopen in a fresh host (no analysis in memory).
+        let proj = dir.path().join("p.rdaw");
+        d.call("save_project", json!({"path": proj.to_string_lossy()}))
+            .unwrap();
+        let mut d2 = Dispatcher::new(Core::new(), None, OriginKind::User);
+        d2.call("open_project", json!({"path": proj.to_string_lossy()}))
+            .unwrap();
+        let id3 = d2
+            .call(
+                "open_music_analysis",
+                json!({"path": path.to_string_lossy(), "clip": clip}),
+            )
+            .unwrap()
+            .value["analysis_id"]
+            .clone();
+        let r = fix(&mut d2, json!({"analysis": id3, "op": "view"}))
+            .unwrap()
+            .value;
+        assert_eq!(r["chords"][1]["display"], "D♭");
+
+        // Branches keep their own corrections.
+        d.call("create_branch", json!({"name": "alt"})).unwrap();
+        d.call("switch_branch", json!({"branch": "alt"})).unwrap();
+        fix(
+            &mut d,
+            json!({"analysis": id2, "op": "relabel", "item": "pc0", "label": "Ebm7"}),
+        )
+        .unwrap();
+        d.call("switch_branch", json!({"branch": "main"})).unwrap();
+        let r = fix(&mut d, json!({"analysis": id2, "op": "view"}))
+            .unwrap()
+            .value;
+        assert_eq!(r["chords"][0]["display"], "E♭m");
+
+        // Two peers relabel the same chord at once: one shows, the other is
+        // a conflict the person can drop.
+        let mut peer = Dispatcher::new(d.core.fork(), None, OriginKind::User);
+        let pid = peer
+            .call(
+                "open_music_analysis",
+                json!({"path": path.to_string_lossy(), "clip": clip}),
+            )
+            .unwrap()
+            .value["analysis_id"]
+            .clone();
+        fix(
+            &mut d,
+            json!({"analysis": id2, "op": "relabel", "item": "pc2", "label": "Gb"}),
+        )
+        .unwrap();
+        fix(
+            &mut peer,
+            json!({"analysis": pid, "op": "relabel", "item": "pc2", "label": "Gbmaj7"}),
+        )
+        .unwrap();
+        let theirs = peer.core.export_updates(&[]).unwrap();
+        d.core.import_remote(&theirs).unwrap();
+        let r = fix(&mut d, json!({"analysis": id2, "op": "view"}))
+            .unwrap()
+            .value;
+        let conflicts = r["conflicts"].as_array().unwrap().clone();
+        assert_eq!(conflicts.len(), 1, "{r}");
+        fix(
+            &mut d,
+            json!({"analysis": id2, "op": "revert", "item": conflicts[0]}),
+        )
+        .unwrap();
+        let r = fix(&mut d, json!({"analysis": id2, "op": "view"}))
+            .unwrap()
+            .value;
+        assert!(r["conflicts"].as_array().unwrap().is_empty());
+        // One peer locks a correction while another relabels the same one:
+        // both edits survive the merge (no silent unlock).
+        let r = fix(&mut d, json!({"analysis": id2, "op": "view"}))
+            .unwrap()
+            .value;
+        let gb = r["chords"][2]["id"].as_str().unwrap().to_string();
+        let mut peer = Dispatcher::new(d.core.fork(), None, OriginKind::User);
+        let pid = peer
+            .call(
+                "open_music_analysis",
+                json!({"path": path.to_string_lossy(), "clip": clip}),
+            )
+            .unwrap()
+            .value["analysis_id"]
+            .clone();
+        fix(&mut d, json!({"analysis": id2, "op": "lock", "item": gb})).unwrap();
+        fix(
+            &mut peer,
+            json!({"analysis": pid, "op": "relabel", "item": gb, "label": "Gbmaj7"}),
+        )
+        .unwrap();
+        let theirs = peer.core.export_updates(&[]).unwrap();
+        d.core.import_remote(&theirs).unwrap();
+        let r = fix(&mut d, json!({"analysis": id2, "op": "view"}))
+            .unwrap()
+            .value;
+        assert_eq!(
+            (
+                r["chords"][2]["label"].as_str(),
+                r["chords"][2]["locked"].as_bool()
+            ),
+            (Some("Gbmaj7"), Some(true)),
+            "{r}"
+        );
+        // The tempo never moved.
+        assert_eq!(d.core.project().tempo_bpm, 90.0);
+    }
+
+    /// Split, merge, move, revert and the rerun proposal.
+    #[test]
+    fn music_review_split_merge_move_and_proposals() {
+        use sha2::{Digest, Sha256};
+        let dir = tempfile::TempDir::new().unwrap();
+        let wav = dir.path().join("silence.wav");
+        write_wav16(&wav, 48_000, &vec![0i16; 48_000 * 4]);
+        let sha: String = Sha256::digest(std::fs::read(&wav).unwrap())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let write = |chords: Value| {
+            let p = dir.path().join("a.json");
+            std::fs::write(
+                &p,
+                json!({
+                    "notes": [], "chords": chords,
+                    "events": [{"us": 0, "key": "Eb:minor", "structure": "verse"}],
+                    "start_us": 0, "end_us": 3_000_000,
+                    "region": {"sha256": sha, "start_frame": 0, "end_frame": 144_000, "rate": 48_000}
+                })
+                .to_string(),
+            )
+            .unwrap();
+            p
+        };
+        let p = write(json!([
+            [0, 1_000_000, "D#:min"],
+            [1_000_000, 3_000_000, "C#:maj6"]
+        ]));
+        let mut d = Dispatcher::new(Core::new(), None, OriginKind::User);
+        let audio = d
+            .call("import_audio", json!({"path": wav.to_string_lossy()}))
+            .unwrap()
+            .value["audio_id"]
+            .clone();
+        let track =
+            d.call("add_track", json!({"kind": "audio"})).unwrap().value["track_id"].clone();
+        let clip = d
+            .call(
+                "add_audio_clip",
+                json!({"track": track, "audio": audio, "start": 0}),
+            )
+            .unwrap()
+            .value["clip_id"]
+            .clone();
+        let id = d
+            .call(
+                "open_music_analysis",
+                json!({"path": p.to_string_lossy(), "clip": clip}),
+            )
+            .unwrap()
+            .value["analysis_id"]
+            .clone();
+        let fix = |d: &mut Dispatcher, args: Value| d.call("correct_music", args).map(|r| r.value);
+        let r = fix(
+            &mut d,
+            json!({"analysis": id, "op": "split", "item": "pc1", "at_sec": 2.0}),
+        )
+        .unwrap();
+        assert_eq!(r["chords"].as_array().unwrap().len(), 3);
+        let a = r["chords"][1]["id"].clone();
+        let r = fix(&mut d, json!({"analysis": id, "op": "merge", "item": a})).unwrap();
+        assert_eq!(
+            (
+                r["chords"][1]["start"].as_f64(),
+                r["chords"][1]["end"].as_f64()
+            ),
+            (Some(1.0), Some(3.0))
+        );
+        let a = r["chords"][1]["id"].clone();
+        let r = fix(
+            &mut d,
+            json!({"analysis": id, "op": "move", "item": a, "start_sec": 1.5}),
+        )
+        .unwrap();
+        // The prediction under the freed half comes back on its own.
+        assert_eq!(r["chords"][1]["display"], "D♭6");
+        assert_eq!(r["chords"][1]["corrected"], false);
+        assert!(fix(
+            &mut d,
+            json!({"analysis": id, "op": "split", "item": a, "at_sec": 9.0})
+        )
+        .is_err());
+        fix(
+            &mut d,
+            json!({"analysis": id, "op": "relabel", "item": a, "label": "Db"}),
+        )
+        .unwrap();
+        // A rerun that changes its mind: a proposal, not a replacement.
+        let p2 = write(json!([
+            [0, 1_000_000, "D#:min"],
+            [1_000_000, 3_000_000, "E:maj"]
+        ]));
+        let id2 = d
+            .call(
+                "open_music_analysis",
+                json!({"path": p2.to_string_lossy(), "clip": clip}),
+            )
+            .unwrap()
+            .value["analysis_id"]
+            .clone();
+        let r = fix(&mut d, json!({"analysis": id2, "op": "view"})).unwrap();
+        let mine = r["chords"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["corrected"] == true)
+            .unwrap()
+            .clone();
+        assert_eq!(mine["display"], "D♭");
+        assert_eq!(mine["proposal"], "E");
+        let r = fix(
+            &mut d,
+            json!({"analysis": id2, "op": "keep", "item": mine["id"]}),
+        )
+        .unwrap();
+        let mine = r["chords"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["corrected"] == true)
+            .unwrap()
+            .clone();
+        assert!(mine["proposal"].is_null());
+        let r = fix(
+            &mut d,
+            json!({"analysis": id2, "op": "revert", "item": mine["id"]}),
+        )
+        .unwrap();
+        assert!(r["chords"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|c| c["corrected"] == false));
+    }
+
+    /// Music review against a real private recording + saved analysis
+    /// (paths from env, nothing committed). Prints the facts; run with
+    /// `MUSIC_REVIEW_AUDIO=… MUSIC_REVIEW_ANALYSIS=… cargo test -p rdaw-headless music_review_real -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "needs private files named by env"]
+    fn music_review_real_files() {
+        let (Ok(audio), Ok(analysis)) = (
+            std::env::var("MUSIC_REVIEW_AUDIO"),
+            std::env::var("MUSIC_REVIEW_ANALYSIS"),
+        ) else {
+            return;
+        };
+        let mut d = Dispatcher::new(Core::new(), None, OriginKind::User);
+        let audio_id = d
+            .call("import_audio", json!({"path": audio}))
+            .unwrap()
+            .value["audio_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let track = d.call("add_track", json!({"kind": "audio"})).unwrap().value["track_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let clip = d
+            .call(
+                "add_audio_clip",
+                json!({"track": track, "audio": audio_id, "start": 0}),
+            )
+            .unwrap()
+            .value["clip_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let mut v = d
+            .call(
+                "open_music_analysis",
+                json!({"path": analysis, "clip": clip}),
+            )
+            .unwrap()
+            .value;
+        let notes = v["notes"].as_array().unwrap().clone();
+        v["notes"] = json!(notes.len());
+        let touching = notes
+            .windows(2)
+            .filter(|w| w[0][1] == w[1][0] && w[0][2] == w[1][2])
+            .count();
+        let p = d
+            .call(
+                "preview_music_analysis",
+                json!({"analysis": v["analysis_id"], "clip": clip}),
+            )
+            .unwrap()
+            .value;
+        let h = v["harmony"].clone();
+        let bar0 = h["bars"][0].as_f64().unwrap();
+        let at_bar = notes
+            .iter()
+            .find(|n| (n[0].as_f64().unwrap() - bar0).abs() < 1e-6)
+            .cloned();
+        let first_chords: Vec<&Value> = h["chords"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .take(6)
+            .map(|c| &c[3])
+            .collect();
+        println!("REAL harmony: key {} first downbeat {bar0} note there {at_bar:?} chords {first_chords:?} sections {}", h["key"], h["sections"]);
+        v["harmony"] = json!("…");
+        let ctx = d
+            .call("get_musical_context", json!({"clip": clip}))
+            .unwrap()
+            .value;
+        // Expected values come from a private env var, never from source:
+        // MUSIC_REVIEW_EXPECT='{"key":"…","bpm":…,"range":[a,b],"first":[pitch,start_sec]}'.
+        let expect: Value = std::env::var("MUSIC_REVIEW_EXPECT")
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or(Value::Null);
+        let range = json!({"start_sec": expect["range"][0].as_f64().unwrap_or(0.0), "end_sec": expect["range"][1].as_f64().unwrap_or(5.0)});
+        let first = d
+            .call("get_musical_context", json!({"clip": clip, "range": range}))
+            .unwrap()
+            .value;
+        let n0 = &first["notes"]["page"][0];
+        println!("REAL context: {} | first in range: {n0}", ctx["summary"]);
+        if !expect.is_null() {
+            assert_eq!(
+                (ctx["key"].as_str(), ctx["bpm"].as_f64()),
+                (expect["key"].as_str(), expect["bpm"].as_f64())
+            );
+            assert_eq!(
+                (n0["pitch"].as_u64(), n0["start"].as_f64()),
+                (expect["first"][0].as_u64(), expect["first"][1].as_f64())
+            );
+        }
+        println!("REAL open: {v}\nREAL first note: {}\nREAL last end: {}\nREAL touching same-pitch: {touching}\nREAL preview: {p}",
+            notes[0], notes.iter().map(|n| n[1].as_f64().unwrap()).fold(0.0, f64::max));
     }
 
     /// C-105: `import_audio` + `add_audio_clip` through the Dispatcher

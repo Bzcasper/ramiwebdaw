@@ -906,6 +906,88 @@ impl Core {
     /// or `None` when no `preview_moment` is active. The host compiles
     /// this — never [`Core::project`] — while it is set, so the engine
     /// plays the snapshot without touching the live doc.
+    /// Music review: remove then write corrections in ONE commit (one
+    /// undo step). An upsert with an empty id gets a fresh one. The host
+    /// validates spans and labels against the opened analysis; this only
+    /// writes. Returns the upserted ids in order.
+    pub fn commit_music_corrections(
+        &mut self,
+        message: &str,
+        remove: &[String],
+        upsert: &[crate::model::MusicCorrection],
+        origin: &Origin,
+    ) -> Result<Vec<String>, CoreError> {
+        let mut rows = upsert.to_vec();
+        for r in &mut rows {
+            if r.id.is_empty() {
+                r.id = self.next_id();
+            }
+        }
+        let ids = rows.iter().map(|r| r.id.clone()).collect();
+        // An existing correction is edited in place, field by field, so a
+        // peer's concurrent lock and relabel of the same item both survive.
+        let current = self.doc.materialize().project.music_corrections;
+        let rows: Vec<(
+            crate::model::MusicCorrection,
+            Option<crate::model::MusicCorrection>,
+        )> = rows
+            .into_iter()
+            .map(|r| {
+                let prev = current.iter().find(|c| c.id == r.id).cloned();
+                (r, prev)
+            })
+            .collect();
+        let remove = remove.to_vec();
+        self.commit(origin.clone(), message, move |root| {
+            let m = root.ensure_mergeable_map(crate::doc::K_MUSIC_CORRECTIONS)?;
+            for id in &remove {
+                m.delete(id)?;
+            }
+            for (r, prev) in rows {
+                let existing = match (m.get(&r.id), &prev) {
+                    (Some(ValueOrContainer::Container(Container::Map(cm))), Some(p)) => {
+                        Some((cm, p))
+                    }
+                    _ => None,
+                };
+                if let Some((cm, p)) = existing {
+                    if p.start_us != r.start_us {
+                        cm.insert("start_us", r.start_us as i64)?;
+                    }
+                    if p.end_us != r.end_us {
+                        cm.insert("end_us", r.end_us as i64)?;
+                    }
+                    if p.label != r.label {
+                        cm.insert("label", r.label)?;
+                    }
+                    if p.predicted != r.predicted {
+                        cm.insert("predicted", r.predicted)?;
+                    }
+                    if p.locked != r.locked {
+                        cm.insert("locked", r.locked)?;
+                    }
+                    continue;
+                }
+                let cm = m.insert_container(&r.id, LoroMap::new())?;
+                cm.insert("recording", r.recording)?;
+                cm.insert("kind", r.kind)?;
+                cm.insert("start_us", r.start_us as i64)?;
+                cm.insert("end_us", r.end_us as i64)?;
+                cm.insert("label", r.label)?;
+                cm.insert("predicted", r.predicted)?;
+                cm.insert("locked", r.locked)?;
+            }
+            Ok(())
+        })?;
+        Ok(ids)
+    }
+
+    /// Whether a `begin_tx` group is open — hosts that land several
+    /// commands as one step open their own group only when none is.
+    pub fn has_open_tx(&self) -> bool {
+        self.open_tx.is_some()
+    }
+
     pub fn preview_project(&self) -> Option<&Project> {
         self.preview.as_ref().map(|(_, project)| project)
     }
@@ -1432,6 +1514,10 @@ impl Core {
             // state too — the document core has no job table. The host
             // intercepts this query before it reaches here, like
             // `ml_status`; the error says where it runs.
+            Query::GetMusicalContext { .. } | Query::CompareMusic { .. } => Err(CoreError::new(
+                "engine_required",
+                "the music review queries need the app host (headless or desktop), where analyses are opened; retry through the running host's tool surface",
+            )),
             Query::JobStatus { .. } => Err(CoreError::new(
                 "engine_required",
                 "job_status needs the app host (headless or desktop), not the bare core — it is served by `rdaw-headless` or the app (the websocket and MCP transports already route it). This call reached a document-only core; retry through the running host's tool surface",
@@ -2033,6 +2119,17 @@ impl Core {
                 "engine_required",
                 "transcribe_audio needs the app host (headless or desktop), not the bare core — it is served by `rdaw-headless` or the app (the websocket and MCP transports already route it). This call reached a document-only core; retry through the running host's tool surface",
             )),
+            Command::OpenMusicAnalysis { .. }
+            | Command::PreviewMusicAnalysis { .. }
+            | Command::ApplyMusicAnalysis { .. }
+            | Command::CorrectMusic { .. }
+            | Command::AnalyzeMusic { .. }
+            | Command::SetMusicWorker { .. } => {
+                Err(CoreError::new(
+                    "engine_required",
+                    "the music review commands need the app host (headless or desktop), not the bare core; retry through the running host's tool surface",
+                ))
+            }
             Command::BeatboxToPattern { .. } => Err(CoreError::new(
                 "engine_required",
                 "beatbox_to_pattern needs the app host (headless or desktop), not the bare core — it is served by `rdaw-headless` or the app (the websocket and MCP transports already route it). This call reached a document-only core; retry through the running host's tool surface",
@@ -13658,6 +13755,12 @@ impl Core {
                 | Command::CancelJob { .. }
                 | Command::HumToNotes { .. }
                 | Command::TranscribeAudio { .. }
+                | Command::OpenMusicAnalysis { .. }
+                | Command::PreviewMusicAnalysis { .. }
+                | Command::ApplyMusicAnalysis { .. }
+                | Command::CorrectMusic { .. }
+                | Command::AnalyzeMusic { .. }
+                | Command::SetMusicWorker { .. }
                 | Command::BeatboxToPattern { .. }
                 | Command::Show { .. }
                 | Command::Select { .. }

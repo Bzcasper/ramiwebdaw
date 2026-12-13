@@ -301,3 +301,18 @@ plain chat; no scripts, HTML, network resources, dynamic bindings or arbitrary
 commands are accepted. This is a scoped protocol adapter rather than a claim of
 full A2UI renderer conformance. Future components should extend this allowlist
 with explicit typed interactions.
+
+### Music review preview lives in the engine copy only (2026-12-13)
+
+- **Music review worker resamples, not the host (2026-12-13).** The host decodes the recording once (silence and stereo-cancellation checks, channels averaged) and hands the worker mono float32 at the native rate; the worker resamples once to 24 kHz with torchaudio, the same call the reviewed reference probe makes, so results match it bit for bit. The repo only has a linear resampler.
+
+- **Music review corrections are a new doc root (2026-12-13).** `music_corrections` (mergeable map id → {recording SHA-256, kind chord|section, start_us, end_us, label, predicted, locked}) holds a person's relabel/split/merge/move/lock of predicted chords and sections. Spans live in recording time, so they follow the recording, not the clip. Predictions themselves stay out of the doc (session/cache only); corrections are laid over them when read (`music_review::review_items`), which makes a rerun's disagreement a visible proposal instead of a replacement. Materialize validates every field and drops bad rows with a warning; concurrent overlapping corrections both stay in the doc, one shows, the other is reported as a conflict the person can drop. One host command, `correct_music`, writes them (one commit per edit).
+
+The Music review experiment (`open_music_analysis`, `preview_music_analysis`)
+keeps opened analyses and the preview choice in the host dispatcher, never in
+the Loro doc. `compile_for_engine` adds a synthetic GM piano track (and, for
+"melody", silences the source clip) to the project copy it compiles, the same
+way `preview_moment` swaps the engine project without writing the doc. The
+preview is re-placed from the clip's current start and source offset on every
+compile, so a moved clip keeps its preview aligned. `open_music_analysis` is
+refused for agent callers because it reads a file path; the user picks the file.

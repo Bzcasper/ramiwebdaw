@@ -288,6 +288,238 @@ mod tests {
         );
     }
 
+    /// Card 09: the four music-review questions an agent asks, through
+    /// the MCP tool surface (agent origin) on the app's dispatcher. Reads
+    /// never edit; the empty lane is explained, never filled; no paths.
+    #[tokio::test]
+    async fn music_review_agent_scenarios_over_mcp() {
+        use sha2::{Digest, Sha256};
+        let dir = tempfile::TempDir::new().unwrap();
+        // 4 s of 48 kHz mono 16-bit silence.
+        let frames = 48_000u32 * 4;
+        let mut wav = Vec::new();
+        for (tag, v) in [(b"RIFF", 36 + frames * 2), (b"WAVE", 0)] {
+            wav.extend_from_slice(tag);
+            if &tag[..] == b"RIFF" {
+                wav.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        wav.extend_from_slice(b"fmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        for v in [1u16, 1] {
+            wav.extend_from_slice(&v.to_le_bytes());
+        }
+        for v in [48_000u32, 96_000] {
+            wav.extend_from_slice(&v.to_le_bytes());
+        }
+        for v in [2u16, 16] {
+            wav.extend_from_slice(&v.to_le_bytes());
+        }
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&(frames * 2).to_le_bytes());
+        wav.resize(wav.len() + frames as usize * 2, 0);
+        let song = dir.path().join("song.wav");
+        std::fs::write(&song, &wav).unwrap();
+        let sha: String = Sha256::digest(&wav)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let saved = dir.path().join("normalized.json");
+        std::fs::write(
+            &saved,
+            json!({
+                "notes": [
+                    {"start": 1_100_000, "end": 1_400_000, "pitch": 65, "track": 0},
+                    {"start": 1_400_000, "end": 1_800_000, "pitch": 65, "track": 0},
+                    {"start": 2_600_000, "end": 2_900_000, "pitch": 72, "track": 0}
+                ],
+                "chords": [[0, 1_000_000, "D#:min"], [1_000_000, 2_000_000, "C#:maj6"], [2_000_000, 3_000_000, "B:maj6"]],
+                "bars": [0, 2_000_000],
+                "events": [{"us": 0, "key": "F:minor", "meter": [4, 4], "structure": "verse"}],
+                "start_us": 0, "end_us": 3_000_000,
+                "region": {"sha256": sha, "start_frame": 0, "end_frame": 144_000, "rate": 48_000}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let d = Arc::new(Mutex::new(Dispatcher::new(
+            Core::new(),
+            None,
+            OriginKind::User,
+        )));
+        let user = |cmd: &str, args: Value| {
+            let d = Arc::clone(&d);
+            let cmd = cmd.to_string();
+            async move { d.lock().await.call(&cmd, args).unwrap().value }
+        };
+        let audio =
+            user("import_audio", json!({"path": song.to_string_lossy()})).await["audio_id"].clone();
+        let track = user("add_track", json!({"kind": "audio"})).await["track_id"].clone();
+        let clip = user(
+            "add_audio_clip",
+            json!({"track": track, "audio": audio, "start": 3840}),
+        )
+        .await["clip_id"]
+            .clone();
+        let opened = user(
+            "open_music_analysis",
+            json!({"path": saved.to_string_lossy(), "clip": clip}),
+        )
+        .await;
+        let mcp = tokio_backend(Arc::downgrade(&d));
+        let history = |d: Arc<Mutex<Dispatcher>>| async move {
+            d.lock()
+                .await
+                .call("list_history", json!({"limit": 50}))
+                .unwrap()
+                .value
+                .to_string()
+        };
+        let before = history(Arc::clone(&d)).await;
+        let mut said = String::new();
+
+        // 1. "What key and tempo does this clip suggest?"
+        let r = mcp("get_musical_context".into(), json!({"clip": clip}))
+            .await
+            .unwrap();
+        assert_eq!(
+            (r["key"].as_str(), r["bpm"].as_f64()),
+            (Some("F minor"), Some(120.0)),
+            "{r}"
+        );
+        assert_eq!(r["source"]["provider"], "saved replay");
+        assert!(r["summary"].as_str().unwrap().contains("120 BPM"), "{r}");
+        said += &r.to_string();
+
+        // 2. "Show the vocal notes from 1 to 2 seconds."
+        let r = mcp(
+            "get_musical_context".into(),
+            json!({"clip": clip, "range": {"start_sec": 1.0, "end_sec": 2.0}}),
+        )
+        .await
+        .unwrap();
+        let page = r["notes"]["page"].as_array().unwrap();
+        assert_eq!(page.len(), 2, "{r}");
+        assert_eq!(
+            (page[0]["pitch"].as_u64(), page[0]["start"].as_f64()),
+            (Some(65), Some(1.1))
+        );
+        // Clip at bar 2, 90 BPM: 3840 + 1.1 s × 1440 ticks/s — the offset counted once.
+        assert_eq!(page[0]["tick"], 3840 + 1584);
+        assert_eq!(page[1]["start"], 1.4, "a repeated pitch stays two notes");
+        said += &r.to_string();
+
+        // 3. "What did I change in the first two bars?"
+        let id = opened["analysis_id"].clone();
+        let v = user(
+            "correct_music",
+            json!({"analysis": id, "op": "relabel", "item": "pc1", "label": "Db"}),
+        )
+        .await;
+        let cid = v["ids"][0].clone();
+        user(
+            "correct_music",
+            json!({"analysis": id, "op": "lock", "item": cid}),
+        )
+        .await;
+        let mid = history(Arc::clone(&d)).await;
+        // The agent turns "the first two bars" into seconds from the bars
+        // the context lists (the third downbeat, or the analysis end).
+        let ctx = mcp("get_musical_context".into(), json!({"clip": clip}))
+            .await
+            .unwrap();
+        let bars: Vec<f64> = ctx["bars"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|b| b["start"].as_f64().unwrap())
+            .collect();
+        let end = bars
+            .get(2)
+            .copied()
+            .unwrap_or(ctx["coverage"]["analysis"][1].as_f64().unwrap());
+        let r = mcp(
+            "compare_music".into(),
+            json!({"clip": clip, "range": {"start_sec": bars[0], "end_sec": end}}),
+        )
+        .await
+        .unwrap();
+        let c = &r["changes"][0];
+        assert_eq!(
+            (
+                c["predicted"].as_str(),
+                c["accepted"].as_str(),
+                c["locked"].as_bool()
+            ),
+            (Some("D♭6"), Some("D♭"), Some(true)),
+            "{r}"
+        );
+        assert_eq!(r["changes"].as_array().unwrap().len(), 1);
+        said += &r.to_string();
+
+        // 4. "Give me the instrumental lead."
+        let r = mcp(
+            "get_musical_context".into(),
+            json!({"clip": clip, "lane": "instrumental"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r["notes"]["total"], 0);
+        assert!(
+            r["warnings"].to_string().contains("no instrumental notes"),
+            "{r}"
+        );
+        let tracks = d.lock().await.core().project().tracks.len();
+        let e = mcp(
+            "apply_music_analysis".into(),
+            json!({"analysis": id, "clip": clip, "lane": "instrumental", "track": track}),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            e.message.contains("no notes in that lane") || e.message.contains("predicted no notes"),
+            "{}",
+            e.message
+        );
+        assert_eq!(
+            d.lock().await.core().project().tracks.len(),
+            tracks,
+            "no blank track"
+        );
+        said += &r.to_string();
+
+        // Reads made no edits: history moved only for the user's own two.
+        assert_ne!(before, mid);
+        assert_eq!(history(Arc::clone(&d)).await, mid);
+        // Permission: agents cannot open files or change the worker setup.
+        let e = mcp(
+            "open_music_analysis".into(),
+            json!({"path": saved.to_string_lossy(), "clip": clip}),
+        )
+        .await
+        .unwrap_err();
+        assert!(e.message.contains("agents cannot"), "{}", e.message);
+        assert!(mcp("set_music_worker".into(), json!({"simulate": true}))
+            .await
+            .is_err());
+        // Malformed and stale ids say what is valid.
+        let e = mcp("get_musical_context".into(), json!({"clip": "nope"}))
+            .await
+            .unwrap_err();
+        assert!(e.message.contains(clip.as_str().unwrap()), "{}", e.message);
+        user("delete_clips", json!({"clips": [clip]})).await;
+        assert!(mcp("compare_music".into(), json!({"clip": clip}))
+            .await
+            .is_err());
+        // Nothing private leaks: no paths or file names in what the agent read.
+        let dirs = dir.path().to_string_lossy().to_string();
+        assert!(
+            !said.contains(&dirs)
+                && !said.contains("normalized.json")
+                && !said.contains("song.wav")
+        );
+    }
+
     /// `tools/list` stays small for a fresh agent, every `$ref` still
     /// resolves, and the full text stays reachable via `describe_tool`.
     #[test]
@@ -296,8 +528,9 @@ mod tests {
         let mcp: Vec<Tool> = tools.iter().map(mcp_tool).collect();
         let bytes = serde_json::to_string(&mcp).unwrap().len();
         // 119 KiB since set_performance (Rami, 2026-12-01; a dynamic tool list
-        // is the later fix); 117 after preview_param, 114 after listen.
-        assert!(bytes < 119 * 1024, "MCP tools/list grew to {bytes} bytes");
+        // is the later fix); 117 after preview_param, 114 after listen;
+        // 128 for the eight music-review tools (Rami, 2026-12-13).
+        assert!(bytes < 128 * 1024, "MCP tools/list grew to {bytes} bytes");
         for t in &mcp {
             let schema = Value::Object((*t.input_schema).clone());
             refs(&schema, &mut |name| {

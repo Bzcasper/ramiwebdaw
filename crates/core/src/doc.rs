@@ -196,20 +196,21 @@ use crate::model::MELODIC_ROOT_DEFAULT;
 use crate::model::{
     slicer_max_markers, AudioDerivation, AudioFile, AutomationLane, AutomationPoint,
     AutomationTarget, ChatMsg, ChatRole, Clip, Effect, EffectKind, EnergyPoint, Instrument,
-    KeySignature, LoopRegion, Metronome, Note, NotePerformance, Pad, PadMode, Pattern,
-    PatternOrigin, Performance, PluginRef, Project, ResynthModel, ResynthMorphTarget,
+    KeySignature, LoopRegion, Metronome, MusicCorrection, Note, NotePerformance, Pad, PadMode,
+    Pattern, PatternOrigin, Performance, PluginRef, Project, ResynthModel, ResynthMorphTarget,
     ResynthPartial, ReturnBus, SamplerMode, Section, Slot, Strip, Take, Track, TrackKind,
     TrackRole, AUTOMATION_LANES_MAX, AUTOMATION_POINTS_MAX, CHAT_CHIP_MAX_CHARS, CHAT_MAX_CHIPS,
     CHAT_TEXT_MAX_CHARS, CLIP_GAIN_MAX_DB, CLIP_GAIN_MIN_DB, DEFAULT_FADE_CURVE, DEFAULT_KEY_ROOT,
     DEFAULT_KEY_SCALE, DEFAULT_NAME, DEFAULT_PATTERN_LEN, DEFAULT_TEMPO, DEFAULT_VELOCITY,
-    ENERGY_POINTS_MAX, FADE_CURVES, NAME_MAX_CHARS, PAD_ATTACK_MAX_MS, PAD_CHOKE_MAX,
-    PAD_DECAY_MAX_MS, PAD_GAIN_MAX_DB, PAD_GAIN_MIN_DB, PAD_PAN_MAX, PAD_PAN_MIN, PAD_PITCH_MAX,
-    PAD_PITCH_MIN, PAD_RELEASE_DEFAULT_MS, PAD_RELEASE_MAX_MS, PATTERN_LEN_MAX, PATTERN_LEN_MIN,
-    PATTERN_LEN_STEP, RESYNTH_ATTACK_MAX_MS, RESYNTH_BRIGHTNESS_MAX, RESYNTH_BRIGHTNESS_MIN,
-    RESYNTH_DECAY_MAX, RESYNTH_DECAY_MIN, RESYNTH_MAX_ENV_POINTS, RESYNTH_MAX_PARTIALS,
-    RESYNTH_NOISE_BANDS, RESYNTH_PARTIAL_GAIN_MAX, SCHEMA_VERSION, SEND_MAX_DB, SEND_MIN_DB,
-    SLICER_ROOT_DEFAULT, STEP_TICKS, STRIP_FX_MAX, STRIP_PAN_MAX, STRIP_PAN_MIN,
-    STRIP_VOLUME_MAX_DB, STRIP_VOLUME_MIN_DB, TEMPO_MAX, TEMPO_MIN, TRACK_COLOR_COUNT,
+    ENERGY_POINTS_MAX, FADE_CURVES, MUSIC_CORRECTIONS_MAX, MUSIC_LABEL_MAX_CHARS, NAME_MAX_CHARS,
+    PAD_ATTACK_MAX_MS, PAD_CHOKE_MAX, PAD_DECAY_MAX_MS, PAD_GAIN_MAX_DB, PAD_GAIN_MIN_DB,
+    PAD_PAN_MAX, PAD_PAN_MIN, PAD_PITCH_MAX, PAD_PITCH_MIN, PAD_RELEASE_DEFAULT_MS,
+    PAD_RELEASE_MAX_MS, PATTERN_LEN_MAX, PATTERN_LEN_MIN, PATTERN_LEN_STEP, RESYNTH_ATTACK_MAX_MS,
+    RESYNTH_BRIGHTNESS_MAX, RESYNTH_BRIGHTNESS_MIN, RESYNTH_DECAY_MAX, RESYNTH_DECAY_MIN,
+    RESYNTH_MAX_ENV_POINTS, RESYNTH_MAX_PARTIALS, RESYNTH_NOISE_BANDS, RESYNTH_PARTIAL_GAIN_MAX,
+    SCHEMA_VERSION, SEND_MAX_DB, SEND_MIN_DB, SLICER_ROOT_DEFAULT, STEP_TICKS, STRIP_FX_MAX,
+    STRIP_PAN_MAX, STRIP_PAN_MIN, STRIP_VOLUME_MAX_DB, STRIP_VOLUME_MIN_DB, TEMPO_MAX, TEMPO_MIN,
+    TRACK_COLOR_COUNT,
 };
 use crate::params::{synth_param, ParamKind, SYNTH_PARAMS};
 use crate::theory;
@@ -224,6 +225,8 @@ pub(crate) const K_PATTERNS: &str = "patterns";
 pub(crate) const K_SLOTS: &str = "slots";
 /// Root key of the `LoroMap` section-id → section (named ruler ranges).
 pub(crate) const K_SECTIONS: &str = "sections";
+/// Music review corrections: `LoroMap` correction-id → map.
+pub(crate) const K_MUSIC_CORRECTIONS: &str = "music_corrections";
 /// Root key of the `LoroMap` tick-as-decimal-string → `f64` holding the
 /// project's energy curve breakpoints (see [`crate::model::EnergyPoint`]).
 pub(crate) const K_ENERGY: &str = "energy";
@@ -1037,6 +1040,7 @@ impl ProjectDoc {
         project.metronome = read_metronome(&root, &mut warnings);
         project.chat = read_chat(&root, &mut warnings);
         project.sections = read_sections(&root, &mut warnings);
+        project.music_corrections = read_music_corrections(&root, &mut warnings);
         project.energy = read_energy(&root, &mut warnings);
         project.audio = read_audio(&root, &mut warnings);
 
@@ -4413,6 +4417,81 @@ fn read_sections(root: &LoroMap, warnings: &mut Vec<String>) -> Vec<Section> {
     // deterministic across peers.
     sections.sort_by(|a, b| (a.start, a.end, &a.id).cmp(&(b.start, b.end, &b.id)));
     sections
+}
+
+/// `music_corrections` root → validated, sorted corrections. Anything
+/// malformed is dropped with a warning; at most
+/// [`MUSIC_CORRECTIONS_MAX`] survive.
+fn read_music_corrections(root: &LoroMap, warnings: &mut Vec<String>) -> Vec<MusicCorrection> {
+    let m = match root.get(K_MUSIC_CORRECTIONS) {
+        None | Some(ValueOrContainer::Value(LoroValue::Null)) => return Vec::new(),
+        Some(ValueOrContainer::Container(Container::Map(m))) => m,
+        Some(other) => {
+            warnings.push(format!(
+                "project.{K_MUSIC_CORRECTIONS} is {}, expected a map; using []",
+                describe(&other)
+            ));
+            return Vec::new();
+        }
+    };
+    let mut out = Vec::new();
+    m.for_each(|key, el| {
+        let ctx = format!("music correction \"{key}\"");
+        let Some(cm) = element_map(&el, &ctx, warnings) else {
+            return;
+        };
+        let recording = req_str(cm, "recording", &ctx, warnings).unwrap_or_default();
+        let kind = req_str(cm, "kind", &ctx, warnings).unwrap_or_default();
+        let label = req_str(cm, "label", &ctx, warnings).unwrap_or_default();
+        let predicted = opt_str(cm, "predicted", &ctx, warnings).unwrap_or_default();
+        let locked = opt_bool(cm, "locked", &ctx, warnings).unwrap_or(false);
+        let start = opt_i64(cm, "start_us", &ctx, warnings);
+        let end = opt_i64(cm, "end_us", &ctx, warnings);
+        let ok_hex = recording.len() == 64 && recording.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+        let ok_label = !label.trim().is_empty() && label.chars().count() <= MUSIC_LABEL_MAX_CHARS;
+        match (start, end) {
+            (Some(s), Some(e))
+                if ok_hex
+                    && ok_label
+                    && (kind == "chord" || kind == "section")
+                    && s >= 0
+                    && e > s
+                    && e <= 86_400_000_000
+                    && predicted.chars().count() <= 4 * MUSIC_LABEL_MAX_CHARS =>
+            {
+                out.push(MusicCorrection {
+                    id: key.to_string(),
+                    recording,
+                    kind,
+                    start_us: s as u64,
+                    end_us: e as u64,
+                    label,
+                    predicted,
+                    locked,
+                })
+            }
+            _ => warnings.push(format!(
+                "{ctx} needs a 64-hex recording, kind chord|section, a 1–{MUSIC_LABEL_MAX_CHARS} character label and 0 <= start_us < end_us; dropped"
+            )),
+        }
+    });
+    out.sort_by(|a, b| {
+        (&a.recording, &a.kind, a.start_us, a.end_us, &a.id).cmp(&(
+            &b.recording,
+            &b.kind,
+            b.start_us,
+            b.end_us,
+            &b.id,
+        ))
+    });
+    if out.len() > MUSIC_CORRECTIONS_MAX {
+        warnings.push(format!(
+            "{} music corrections, above {MUSIC_CORRECTIONS_MAX}; the rest ignored",
+            out.len()
+        ));
+        out.truncate(MUSIC_CORRECTIONS_MAX);
+    }
+    out
 }
 
 fn read_section(key: &str, el: &ValueOrContainer, warnings: &mut Vec<String>) -> Option<Section> {

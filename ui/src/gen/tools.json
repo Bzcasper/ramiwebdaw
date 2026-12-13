@@ -13691,6 +13691,1420 @@
       "name": "transcribe_audio"
     },
     {
+      "description": "Music review: open a saved melody analysis for an audio clip. User only.\n\nThe file comes from the user's picker in the Music review dock;\nan agent call is refused (ask the user to click Music review →\nOpen saved analysis instead). `path`: the saved `normalized.json` the user picked. `clip`:\nthe audio clip id it belongs to. The file's recording digest\n(SHA-256) must match the bytes of the clip's active take, and\nits region must fit inside that recording — another recording\nis refused. Nothing is written to the project: no undo step, no\ntrack, no dirty flag. Returns `{\"analysis_id\",\"provider\":\"saved\",\n\"range_sec\":[start,end],\"vocal_notes\",\"instrumental_notes\",\n\"chords\",\"beats\",\"bars\",\"key\",\"meter\",\"bpm\",\"notes\":[[start_sec,\nend_sec,pitch,lane]…]}` (`lane` 0 vocal, 1 instrumental; times\nare seconds into the recording). Served by the host.\n\nExample: `{\"cmd\":\"open_music_analysis\",\"args\":{\"path\":\"/a/normalized.json\",\"clip\":\"c7\"}}`",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "clip": {
+            "description": "Audio clip id.",
+            "type": "string"
+          },
+          "path": {
+            "description": "User-picked file.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "path",
+          "clip"
+        ],
+        "type": "object"
+      },
+      "kind": "command",
+      "name": "open_music_analysis"
+    },
+    {
+      "description": "Music review: hear an opened analysis against its clip.\n\nVIEW command like `preview_moment`: the engine plays a synthetic GM\npiano track with the predicted vocal melody under the clip; the\nproject doc is never written, nothing is undoable, and it is\nsafe while playing (no restart). The preview follows the clip\nwhen it moves.\n\n`analysis`: an `analysis_id` from `open_music_analysis`, or\n`null` to stop the preview (prior monitoring comes back).\n`clip`: the audio clip id. `mode`: `\"original\"` (recording\nonly), `\"melody\"` (prediction only — the clip is silenced in the\npreview, not muted in the project) or `\"both\"` (default).\nReturns `{\"previewing\":<analysis id>|null,\"mode\",\"notes\":<placed\ncount>}`.\n\nExample: `{\"cmd\":\"preview_music_analysis\",\"args\":{\"analysis\":\"ma-1\",\"clip\":\"c7\"}}`",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "analysis": {
+            "default": null,
+            "description": "Analysis id; null stops.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "clip": {
+            "default": null,
+            "description": "Audio clip id.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "mode": {
+            "default": null,
+            "description": "original, melody or both (default).",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "kind": "command",
+      "name": "preview_music_analysis"
+    },
+    {
+      "description": "Music review: correct an opened analysis' chords and sections.\nSaved in the project; a rerun never replaces a correction.\n\n`op`: `view` (read only), `relabel` (+`label`: chord like `\"Db\"`,\n`\"C#:maj6\"`, `\"N\"`, or a section name), `split` (+`at_sec`),\n`merge` (with the next item), `move` (+`start_sec`/`end_sec`),\n`lock`, `unlock`, `revert` (back to the prediction), `keep`\n(dismiss a rerun proposal). `item`: an id from `review` in the\nreply of `open_music_analysis` or of this command. Times are\nrecording seconds. One undo step. Locked items refuse edits.\n\nExample: `{\"cmd\":\"correct_music\",\"args\":{\"analysis\":\"m1\",\"op\":\"relabel\",\"item\":\"pc2\",\"label\":\"Db\"}}`",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "analysis": {
+            "description": "Opened analysis id.",
+            "type": "string"
+          },
+          "at_sec": {
+            "default": null,
+            "description": "Split point, recording seconds.",
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "end_sec": {
+            "default": null,
+            "description": "New end, recording seconds (move).",
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "item": {
+            "default": null,
+            "description": "Item id (all ops but view).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "label": {
+            "default": null,
+            "description": "New label (relabel).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "op": {
+            "description": "view, relabel, split, merge, move, lock, unlock, revert or keep.",
+            "type": "string"
+          },
+          "start_sec": {
+            "default": null,
+            "description": "New start, recording seconds (move).",
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "analysis",
+          "op"
+        ],
+        "type": "object"
+      },
+      "kind": "command",
+      "name": "correct_music"
+    },
+    {
+      "description": "Music review: land an opened analysis as editable notes or sections.\n\n`analysis`/`clip`: as for `preview_music_analysis`. `lane`:\n`\"vocal\"` (default), `\"instrumental\"`, `\"chords\"` (generated\nblock chords, not extracted instruments) — these need `track`, a\nmelodic track — or `\"sections\"` (ruler sections, no track). `range`: optional\n`{start_sec,end_sec}` in recording seconds; default the analysis\nregion inside the clip, at most 64 bars. Timing is kept exactly\n(no quantize, no key snap), repeated attacks stay separate,\nvelocity is the synthetic default. ONE undo step; the audio and\ntempo are untouched. Returns `{\"pattern_id\",\"notes\"}`.\n\nExample: `{\"cmd\":\"apply_music_analysis\",\"args\":{\"track\":\"t3\",\"analysis\":\"ma-1\",\"clip\":\"c7\"}}`",
+      "input_schema": {
+        "$defs": {
+          "AutoSliceMethod": {
+            "description": "`auto_slice`'s `method` — where the slice markers come from.\nSerializes as the snake_case strings `\"transients\"`/`\"grid\"`.",
+            "oneOf": [
+              {
+                "const": "transients",
+                "description": "Onset detection (`rdaw_analysis::onsets`) over the sliced\nfile's mono mixdown — one marker per detected transient.",
+                "type": "string"
+              },
+              {
+                "const": "grid",
+                "description": "`count` evenly spaced markers across the file's duration,\nstarting at 0.",
+                "type": "string"
+              }
+            ]
+          },
+          "AutomationPoint": {
+            "description": "One breakpoint of an [`AutomationLane`]: the target's value at a\ntick, linear to the next point.",
+            "properties": {
+              "ticks": {
+                "description": "Position on the track timeline in ticks (PPQ 960, 4/4: 1 bar =\n3840, one 16th step = 240).",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "value": {
+                "description": "The target's value at `ticks` — in the target's native units\n(dB for volume/send, −1–1 for pan, the param's units otherwise).",
+                "format": "double",
+                "type": "number"
+              }
+            },
+            "required": [
+              "ticks",
+              "value"
+            ],
+            "type": "object"
+          },
+          "AutomationTarget": {
+            "description": "What an [`AutomationLane`] drives — serde-tagged by `\"kind\"`\n(`\"volume\"`, `\"pan\"`, `\"send\"`, `\"instrument_param\"`,\n`\"effect_param\"`). Every target lives on the lane's own track;\n`send` resolves against `project.returns` by id.",
+            "oneOf": [
+              {
+                "description": "The track's strip volume in dB\n([`STRIP_VOLUME_MIN_DB`]..=[`STRIP_VOLUME_MAX_DB`]).",
+                "properties": {
+                  "kind": {
+                    "const": "volume",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind"
+                ],
+                "type": "object"
+              },
+              {
+                "description": "The track's strip pan ([`STRIP_PAN_MIN`]..=[`STRIP_PAN_MAX`]).",
+                "properties": {
+                  "kind": {
+                    "const": "pan",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind"
+                ],
+                "type": "object"
+              },
+              {
+                "description": "The send level into one return bus in dB\n([`SEND_MIN_DB`]..=[`SEND_MAX_DB`]).",
+                "properties": {
+                  "kind": {
+                    "const": "send",
+                    "type": "string"
+                  },
+                  "return_id": {
+                    "description": "The return bus the send feeds (a `project.returns[].id`).",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "return_id"
+                ],
+                "type": "object"
+              },
+              {
+                "description": "One numeric param of the track's instrument: a\n[`crate::params::SYNTH_PARAMS`] id on a synth, or `\"root\"`\n(0–127) on a melodic sampler. Kits, slicers and audio tracks\nhave no automatable instrument params.",
+                "properties": {
+                  "kind": {
+                    "const": "instrument_param",
+                    "type": "string"
+                  },
+                  "param": {
+                    "description": "The param id — the valid ids depend on the instrument kind\n(`list_param_descriptors` reports them).",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "param"
+                ],
+                "type": "object"
+              },
+              {
+                "description": "One param of an effect on the track's strip.",
+                "properties": {
+                  "effect": {
+                    "description": "The effect id (a `strip.fx[].id` on the same track).",
+                    "type": "string"
+                  },
+                  "kind": {
+                    "const": "effect_param",
+                    "type": "string"
+                  },
+                  "param": {
+                    "description": "A param id of that effect's kind (`list_effect_kinds`).",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "effect",
+                  "param"
+                ],
+                "type": "object"
+              }
+            ]
+          },
+          "EnergyPoint": {
+            "description": "One breakpoint of the project's energy curve (see\n[`Project::energy`]): the value at `tick`, linear to the next point.\nValidity invariants (kept by `set_energy_points` and materialize):\nsorted by `tick`, unique ticks, `value` in 0..=1, at most\n[`ENERGY_POINTS_MAX`] points.",
+            "properties": {
+              "tick": {
+                "description": "Position on the song timeline in ticks (PPQ 960, 4/4: 1 bar =\n3840, one 16th step = 240).",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "value": {
+                "description": "Energy at `tick`, 0..=1: 0 = sparse (little playing), 1 = full\n(everything playing).",
+                "format": "float",
+                "type": "number"
+              }
+            },
+            "required": [
+              "tick",
+              "value"
+            ],
+            "type": "object"
+          },
+          "NewNote": {
+            "description": "One note for [`Command::AddNotes`] — see that command's description for\nranges and the meaning of each field.",
+            "properties": {
+              "detune": {
+                "default": null,
+                "description": "Pitch offset in semitones; default 0.",
+                "format": "float",
+                "type": [
+                  "number",
+                  "null"
+                ]
+              },
+              "key": {
+                "description": "MIDI note number, 0–127.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "len": {
+                "description": "Note length in ticks, ≥ 1.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "start": {
+                "description": "Start offset in ticks from the pattern start, < the pattern's\n`length_ticks`.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "vel": {
+                "default": null,
+                "description": "Velocity 0–1; default 0.8.",
+                "format": "double",
+                "type": [
+                  "number",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "key",
+              "start",
+              "len"
+            ],
+            "type": "object"
+          },
+          "NoteGestures": {
+            "description": "A note's gestures.",
+            "properties": {
+              "gestures": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/NotePerformance"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "`null` clears."
+              },
+              "id": {
+                "description": "Note id.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "id"
+            ],
+            "type": "object"
+          },
+          "NotePerformance": {
+            "additionalProperties": false,
+            "description": "One note's gestures; all optional.",
+            "properties": {
+              "bend": {
+                "description": "Pitch: ≤32 `[ms 0–12000, cents ±2400]` points, linear.",
+                "items": {
+                  "items": {
+                    "format": "float",
+                    "type": "number"
+                  },
+                  "maxItems": 2,
+                  "minItems": 2,
+                  "type": "array"
+                },
+                "type": "array"
+              },
+              "expr": {
+                "description": "Loudness: ≤32 `[ms, 0–1]` points, linear.",
+                "items": {
+                  "items": {
+                    "format": "float",
+                    "type": "number"
+                  },
+                  "maxItems": 2,
+                  "minItems": 2,
+                  "type": "array"
+                },
+                "type": "array"
+              },
+              "gate": {
+                "description": "Length × written, 0.05–16.",
+                "format": "float",
+                "type": [
+                  "number",
+                  "null"
+                ]
+              },
+              "shift_ms": {
+                "description": "Ms late (+) or early (−), ±2000.",
+                "format": "float",
+                "type": "number"
+              },
+              "slur": {
+                "description": "Legato from the note before (one-note lines).",
+                "type": "boolean"
+              },
+              "vibrato": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/Vibrato"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Added to `bend`."
+              }
+            },
+            "type": "object"
+          },
+          "NoteUpdate": {
+            "description": "One per-note update for [`Command::UpdateNotes`]: the `id` of an\nexisting note plus only the fields to change (same ranges as\n`add_notes`).",
+            "properties": {
+              "detune": {
+                "default": null,
+                "description": "New pitch offset in semitones.",
+                "format": "float",
+                "type": [
+                  "number",
+                  "null"
+                ]
+              },
+              "id": {
+                "description": "Id of the note to change (from `add_notes` → `note_ids` or\n`get_pattern` → `notes[].id`).",
+                "type": "string"
+              },
+              "key": {
+                "default": null,
+                "description": "New MIDI note number, 0–127.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "len": {
+                "default": null,
+                "description": "New length in ticks, ≥ 1.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "start": {
+                "default": null,
+                "description": "New start offset in ticks, < the pattern's `length_ticks`.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "vel": {
+                "default": null,
+                "description": "New velocity, 0–1.",
+                "format": "double",
+                "type": [
+                  "number",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "id"
+            ],
+            "type": "object"
+          },
+          "PadMode": {
+            "description": "How a pad plays its sample. Serializes as `\"one_shot\"` or `\"gated\"`.",
+            "oneOf": [
+              {
+                "const": "one_shot",
+                "description": "Play the sample to the end regardless of the note length (default).",
+                "type": "string"
+              },
+              {
+                "const": "gated",
+                "description": "Stop the sample at note-off (the release stage still applies).",
+                "type": "string"
+              }
+            ]
+          },
+          "PartialGainEdit": {
+            "description": "One per-partial gain edit for `sculpt_resynth`.",
+            "properties": {
+              "gain": {
+                "description": "Linear gain multiplier (`0.0..=4.0`; `1.0` = original, `0.0` = muted).",
+                "format": "double",
+                "type": "number"
+              },
+              "index": {
+                "description": "0-based partial index in `model.partials` (`0..partials.len()`).",
+                "format": "uint",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "index",
+              "gain"
+            ],
+            "type": "object"
+          },
+          "PreviewParamTarget": {
+            "description": "Which continuous parameter a [`Command::PreviewParam`] moves.\n\nThe variants mirror the committed setters they validate against:\n`set_track_volume`, `set_track_pan`, `set_send`, `set_effect_param`\nand `set_instrument_param`. Values use the same native units and\nranges as those commands.",
+            "oneOf": [
+              {
+                "description": "A strip fader: a track id, a return-bus id, or `\"master\"`.",
+                "properties": {
+                  "kind": {
+                    "const": "track_volume",
+                    "type": "string"
+                  },
+                  "track": {
+                    "description": "Id of the strip to move.",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "track"
+                ],
+                "type": "object"
+              },
+              {
+                "description": "A strip pan knob: a track id, a return-bus id, or `\"master\"`.",
+                "properties": {
+                  "kind": {
+                    "const": "track_pan",
+                    "type": "string"
+                  },
+                  "track": {
+                    "description": "Id of the strip to move.",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "track"
+                ],
+                "type": "object"
+              },
+              {
+                "description": "A track send into a return bus.",
+                "properties": {
+                  "kind": {
+                    "const": "send",
+                    "type": "string"
+                  },
+                  "return_id": {
+                    "description": "Id of the return bus the send feeds.",
+                    "type": "string"
+                  },
+                  "track": {
+                    "description": "Id of the sending track.",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "track",
+                  "return_id"
+                ],
+                "type": "object"
+              },
+              {
+                "description": "One parameter of a built-in or Pandora effect slot.",
+                "properties": {
+                  "effect": {
+                    "description": "Id of the effect slot.",
+                    "type": "string"
+                  },
+                  "kind": {
+                    "const": "effect_param",
+                    "type": "string"
+                  },
+                  "param": {
+                    "description": "Effect param id.",
+                    "type": "string"
+                  },
+                  "track": {
+                    "description": "Id of the strip holding the effect: a track, return, or `\"master\"`.",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "track",
+                  "effect",
+                  "param"
+                ],
+                "type": "object"
+              },
+              {
+                "description": "One numeric parameter of a synth instrument.",
+                "properties": {
+                  "kind": {
+                    "const": "instrument_param",
+                    "type": "string"
+                  },
+                  "param": {
+                    "description": "Synth param id.",
+                    "type": "string"
+                  },
+                  "track": {
+                    "description": "Id of the instrument track.",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "track",
+                  "param"
+                ],
+                "type": "object"
+              }
+            ]
+          },
+          "SecRange": {
+            "description": "A range in seconds for `analyze_audio`'s `range` arg:\n`[start_sec, end_sec)` into the analyzed material — the file for an\naudio id, the clip's played region for a clip id. `end_sec` must be\n> `start_sec`, both ≥ 0.",
+            "properties": {
+              "end_sec": {
+                "description": "End in seconds (exclusive), > `start_sec`.",
+                "format": "double",
+                "type": "number"
+              },
+              "start_sec": {
+                "description": "Start in seconds (inclusive), ≥ 0.",
+                "format": "double",
+                "type": "number"
+              }
+            },
+            "required": [
+              "start_sec",
+              "end_sec"
+            ],
+            "type": "object"
+          },
+          "TickRange": {
+            "description": "A tick range for [`Command::Show`]'s `range` arg: `[start, end)` on\nthe timeline (PPQ 960, 4/4: 1 bar = 3840); `end` must be > `start`.",
+            "properties": {
+              "end": {
+                "description": "Tick after the last visible one (exclusive), > `start`.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "start": {
+                "description": "First visible tick (inclusive), ≥ 0.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "start",
+              "end"
+            ],
+            "type": "object"
+          },
+          "Vibrato": {
+            "additionalProperties": false,
+            "description": "Vibrato: starts after `delay_ms`, fades in over `ramp_ms`.",
+            "properties": {
+              "delay_ms": {
+                "default": 0.0,
+                "description": "0–12000.",
+                "format": "float",
+                "type": "number"
+              },
+              "depth_cents": {
+                "description": "Peak cents, 0–200.",
+                "format": "float",
+                "type": "number"
+              },
+              "ramp_ms": {
+                "default": 0.0,
+                "description": "0–12000.",
+                "format": "float",
+                "type": "number"
+              },
+              "rate_end_hz": {
+                "description": "Rate at the note end.",
+                "format": "float",
+                "type": [
+                  "number",
+                  "null"
+                ]
+              },
+              "rate_hz": {
+                "description": "0.5–12.",
+                "format": "float",
+                "type": "number"
+              }
+            },
+            "required": [
+              "rate_hz",
+              "depth_cents"
+            ],
+            "type": "object"
+          }
+        },
+        "additionalProperties": false,
+        "properties": {
+          "analysis": {
+            "description": "Analysis id.",
+            "type": "string"
+          },
+          "clip": {
+            "description": "Audio clip id.",
+            "type": "string"
+          },
+          "lane": {
+            "default": null,
+            "description": "vocal (default), instrumental, chords or sections.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "range": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/SecRange"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Recording seconds."
+          },
+          "track": {
+            "default": null,
+            "description": "Melodic track id (note lanes).",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "analysis",
+          "clip"
+        ],
+        "type": "object"
+      },
+      "kind": "command",
+      "name": "apply_music_analysis"
+    },
+    {
+      "description": "Music review: analyse a range of an audio clip's recording locally.\n\nStarts ONE local worker (the reviewed environment the user set\nwith `set_music_worker`); returns `{\"job_id\"}` at once — poll\n`job_status`, stop with `cancel_job`. A repeat of the same\nrange answers from the local cache at once with the analysis\n(`\"cached\":true`); `run_again` bypasses it. `range`: recording\nseconds, default the clip's visible part, at most 300 s.\n\nExample: `{\"cmd\":\"analyze_music\",\"args\":{\"clip\":\"c7\",\"range\":{\"start_sec\":30,\"end_sec\":105}}}`",
+      "input_schema": {
+        "$defs": {
+          "AutoSliceMethod": {
+            "description": "`auto_slice`'s `method` — where the slice markers come from.\nSerializes as the snake_case strings `\"transients\"`/`\"grid\"`.",
+            "oneOf": [
+              {
+                "const": "transients",
+                "description": "Onset detection (`rdaw_analysis::onsets`) over the sliced\nfile's mono mixdown — one marker per detected transient.",
+                "type": "string"
+              },
+              {
+                "const": "grid",
+                "description": "`count` evenly spaced markers across the file's duration,\nstarting at 0.",
+                "type": "string"
+              }
+            ]
+          },
+          "AutomationPoint": {
+            "description": "One breakpoint of an [`AutomationLane`]: the target's value at a\ntick, linear to the next point.",
+            "properties": {
+              "ticks": {
+                "description": "Position on the track timeline in ticks (PPQ 960, 4/4: 1 bar =\n3840, one 16th step = 240).",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "value": {
+                "description": "The target's value at `ticks` — in the target's native units\n(dB for volume/send, −1–1 for pan, the param's units otherwise).",
+                "format": "double",
+                "type": "number"
+              }
+            },
+            "required": [
+              "ticks",
+              "value"
+            ],
+            "type": "object"
+          },
+          "AutomationTarget": {
+            "description": "What an [`AutomationLane`] drives — serde-tagged by `\"kind\"`\n(`\"volume\"`, `\"pan\"`, `\"send\"`, `\"instrument_param\"`,\n`\"effect_param\"`). Every target lives on the lane's own track;\n`send` resolves against `project.returns` by id.",
+            "oneOf": [
+              {
+                "description": "The track's strip volume in dB\n([`STRIP_VOLUME_MIN_DB`]..=[`STRIP_VOLUME_MAX_DB`]).",
+                "properties": {
+                  "kind": {
+                    "const": "volume",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind"
+                ],
+                "type": "object"
+              },
+              {
+                "description": "The track's strip pan ([`STRIP_PAN_MIN`]..=[`STRIP_PAN_MAX`]).",
+                "properties": {
+                  "kind": {
+                    "const": "pan",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind"
+                ],
+                "type": "object"
+              },
+              {
+                "description": "The send level into one return bus in dB\n([`SEND_MIN_DB`]..=[`SEND_MAX_DB`]).",
+                "properties": {
+                  "kind": {
+                    "const": "send",
+                    "type": "string"
+                  },
+                  "return_id": {
+                    "description": "The return bus the send feeds (a `project.returns[].id`).",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "return_id"
+                ],
+                "type": "object"
+              },
+              {
+                "description": "One numeric param of the track's instrument: a\n[`crate::params::SYNTH_PARAMS`] id on a synth, or `\"root\"`\n(0–127) on a melodic sampler. Kits, slicers and audio tracks\nhave no automatable instrument params.",
+                "properties": {
+                  "kind": {
+                    "const": "instrument_param",
+                    "type": "string"
+                  },
+                  "param": {
+                    "description": "The param id — the valid ids depend on the instrument kind\n(`list_param_descriptors` reports them).",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "param"
+                ],
+                "type": "object"
+              },
+              {
+                "description": "One param of an effect on the track's strip.",
+                "properties": {
+                  "effect": {
+                    "description": "The effect id (a `strip.fx[].id` on the same track).",
+                    "type": "string"
+                  },
+                  "kind": {
+                    "const": "effect_param",
+                    "type": "string"
+                  },
+                  "param": {
+                    "description": "A param id of that effect's kind (`list_effect_kinds`).",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "effect",
+                  "param"
+                ],
+                "type": "object"
+              }
+            ]
+          },
+          "EnergyPoint": {
+            "description": "One breakpoint of the project's energy curve (see\n[`Project::energy`]): the value at `tick`, linear to the next point.\nValidity invariants (kept by `set_energy_points` and materialize):\nsorted by `tick`, unique ticks, `value` in 0..=1, at most\n[`ENERGY_POINTS_MAX`] points.",
+            "properties": {
+              "tick": {
+                "description": "Position on the song timeline in ticks (PPQ 960, 4/4: 1 bar =\n3840, one 16th step = 240).",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "value": {
+                "description": "Energy at `tick`, 0..=1: 0 = sparse (little playing), 1 = full\n(everything playing).",
+                "format": "float",
+                "type": "number"
+              }
+            },
+            "required": [
+              "tick",
+              "value"
+            ],
+            "type": "object"
+          },
+          "NewNote": {
+            "description": "One note for [`Command::AddNotes`] — see that command's description for\nranges and the meaning of each field.",
+            "properties": {
+              "detune": {
+                "default": null,
+                "description": "Pitch offset in semitones; default 0.",
+                "format": "float",
+                "type": [
+                  "number",
+                  "null"
+                ]
+              },
+              "key": {
+                "description": "MIDI note number, 0–127.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "len": {
+                "description": "Note length in ticks, ≥ 1.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "start": {
+                "description": "Start offset in ticks from the pattern start, < the pattern's\n`length_ticks`.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "vel": {
+                "default": null,
+                "description": "Velocity 0–1; default 0.8.",
+                "format": "double",
+                "type": [
+                  "number",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "key",
+              "start",
+              "len"
+            ],
+            "type": "object"
+          },
+          "NoteGestures": {
+            "description": "A note's gestures.",
+            "properties": {
+              "gestures": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/NotePerformance"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "`null` clears."
+              },
+              "id": {
+                "description": "Note id.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "id"
+            ],
+            "type": "object"
+          },
+          "NotePerformance": {
+            "additionalProperties": false,
+            "description": "One note's gestures; all optional.",
+            "properties": {
+              "bend": {
+                "description": "Pitch: ≤32 `[ms 0–12000, cents ±2400]` points, linear.",
+                "items": {
+                  "items": {
+                    "format": "float",
+                    "type": "number"
+                  },
+                  "maxItems": 2,
+                  "minItems": 2,
+                  "type": "array"
+                },
+                "type": "array"
+              },
+              "expr": {
+                "description": "Loudness: ≤32 `[ms, 0–1]` points, linear.",
+                "items": {
+                  "items": {
+                    "format": "float",
+                    "type": "number"
+                  },
+                  "maxItems": 2,
+                  "minItems": 2,
+                  "type": "array"
+                },
+                "type": "array"
+              },
+              "gate": {
+                "description": "Length × written, 0.05–16.",
+                "format": "float",
+                "type": [
+                  "number",
+                  "null"
+                ]
+              },
+              "shift_ms": {
+                "description": "Ms late (+) or early (−), ±2000.",
+                "format": "float",
+                "type": "number"
+              },
+              "slur": {
+                "description": "Legato from the note before (one-note lines).",
+                "type": "boolean"
+              },
+              "vibrato": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/Vibrato"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Added to `bend`."
+              }
+            },
+            "type": "object"
+          },
+          "NoteUpdate": {
+            "description": "One per-note update for [`Command::UpdateNotes`]: the `id` of an\nexisting note plus only the fields to change (same ranges as\n`add_notes`).",
+            "properties": {
+              "detune": {
+                "default": null,
+                "description": "New pitch offset in semitones.",
+                "format": "float",
+                "type": [
+                  "number",
+                  "null"
+                ]
+              },
+              "id": {
+                "description": "Id of the note to change (from `add_notes` → `note_ids` or\n`get_pattern` → `notes[].id`).",
+                "type": "string"
+              },
+              "key": {
+                "default": null,
+                "description": "New MIDI note number, 0–127.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "len": {
+                "default": null,
+                "description": "New length in ticks, ≥ 1.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "start": {
+                "default": null,
+                "description": "New start offset in ticks, < the pattern's `length_ticks`.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "vel": {
+                "default": null,
+                "description": "New velocity, 0–1.",
+                "format": "double",
+                "type": [
+                  "number",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "id"
+            ],
+            "type": "object"
+          },
+          "PadMode": {
+            "description": "How a pad plays its sample. Serializes as `\"one_shot\"` or `\"gated\"`.",
+            "oneOf": [
+              {
+                "const": "one_shot",
+                "description": "Play the sample to the end regardless of the note length (default).",
+                "type": "string"
+              },
+              {
+                "const": "gated",
+                "description": "Stop the sample at note-off (the release stage still applies).",
+                "type": "string"
+              }
+            ]
+          },
+          "PartialGainEdit": {
+            "description": "One per-partial gain edit for `sculpt_resynth`.",
+            "properties": {
+              "gain": {
+                "description": "Linear gain multiplier (`0.0..=4.0`; `1.0` = original, `0.0` = muted).",
+                "format": "double",
+                "type": "number"
+              },
+              "index": {
+                "description": "0-based partial index in `model.partials` (`0..partials.len()`).",
+                "format": "uint",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "index",
+              "gain"
+            ],
+            "type": "object"
+          },
+          "PreviewParamTarget": {
+            "description": "Which continuous parameter a [`Command::PreviewParam`] moves.\n\nThe variants mirror the committed setters they validate against:\n`set_track_volume`, `set_track_pan`, `set_send`, `set_effect_param`\nand `set_instrument_param`. Values use the same native units and\nranges as those commands.",
+            "oneOf": [
+              {
+                "description": "A strip fader: a track id, a return-bus id, or `\"master\"`.",
+                "properties": {
+                  "kind": {
+                    "const": "track_volume",
+                    "type": "string"
+                  },
+                  "track": {
+                    "description": "Id of the strip to move.",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "track"
+                ],
+                "type": "object"
+              },
+              {
+                "description": "A strip pan knob: a track id, a return-bus id, or `\"master\"`.",
+                "properties": {
+                  "kind": {
+                    "const": "track_pan",
+                    "type": "string"
+                  },
+                  "track": {
+                    "description": "Id of the strip to move.",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "track"
+                ],
+                "type": "object"
+              },
+              {
+                "description": "A track send into a return bus.",
+                "properties": {
+                  "kind": {
+                    "const": "send",
+                    "type": "string"
+                  },
+                  "return_id": {
+                    "description": "Id of the return bus the send feeds.",
+                    "type": "string"
+                  },
+                  "track": {
+                    "description": "Id of the sending track.",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "track",
+                  "return_id"
+                ],
+                "type": "object"
+              },
+              {
+                "description": "One parameter of a built-in or Pandora effect slot.",
+                "properties": {
+                  "effect": {
+                    "description": "Id of the effect slot.",
+                    "type": "string"
+                  },
+                  "kind": {
+                    "const": "effect_param",
+                    "type": "string"
+                  },
+                  "param": {
+                    "description": "Effect param id.",
+                    "type": "string"
+                  },
+                  "track": {
+                    "description": "Id of the strip holding the effect: a track, return, or `\"master\"`.",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "track",
+                  "effect",
+                  "param"
+                ],
+                "type": "object"
+              },
+              {
+                "description": "One numeric parameter of a synth instrument.",
+                "properties": {
+                  "kind": {
+                    "const": "instrument_param",
+                    "type": "string"
+                  },
+                  "param": {
+                    "description": "Synth param id.",
+                    "type": "string"
+                  },
+                  "track": {
+                    "description": "Id of the instrument track.",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "track",
+                  "param"
+                ],
+                "type": "object"
+              }
+            ]
+          },
+          "SecRange": {
+            "description": "A range in seconds for `analyze_audio`'s `range` arg:\n`[start_sec, end_sec)` into the analyzed material — the file for an\naudio id, the clip's played region for a clip id. `end_sec` must be\n> `start_sec`, both ≥ 0.",
+            "properties": {
+              "end_sec": {
+                "description": "End in seconds (exclusive), > `start_sec`.",
+                "format": "double",
+                "type": "number"
+              },
+              "start_sec": {
+                "description": "Start in seconds (inclusive), ≥ 0.",
+                "format": "double",
+                "type": "number"
+              }
+            },
+            "required": [
+              "start_sec",
+              "end_sec"
+            ],
+            "type": "object"
+          },
+          "TickRange": {
+            "description": "A tick range for [`Command::Show`]'s `range` arg: `[start, end)` on\nthe timeline (PPQ 960, 4/4: 1 bar = 3840); `end` must be > `start`.",
+            "properties": {
+              "end": {
+                "description": "Tick after the last visible one (exclusive), > `start`.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "start": {
+                "description": "First visible tick (inclusive), ≥ 0.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "start",
+              "end"
+            ],
+            "type": "object"
+          },
+          "Vibrato": {
+            "additionalProperties": false,
+            "description": "Vibrato: starts after `delay_ms`, fades in over `ramp_ms`.",
+            "properties": {
+              "delay_ms": {
+                "default": 0.0,
+                "description": "0–12000.",
+                "format": "float",
+                "type": "number"
+              },
+              "depth_cents": {
+                "description": "Peak cents, 0–200.",
+                "format": "float",
+                "type": "number"
+              },
+              "ramp_ms": {
+                "default": 0.0,
+                "description": "0–12000.",
+                "format": "float",
+                "type": "number"
+              },
+              "rate_end_hz": {
+                "description": "Rate at the note end.",
+                "format": "float",
+                "type": [
+                  "number",
+                  "null"
+                ]
+              },
+              "rate_hz": {
+                "description": "0.5–12.",
+                "format": "float",
+                "type": "number"
+              }
+            },
+            "required": [
+              "rate_hz",
+              "depth_cents"
+            ],
+            "type": "object"
+          }
+        },
+        "additionalProperties": false,
+        "properties": {
+          "clip": {
+            "description": "Audio clip id.",
+            "type": "string"
+          },
+          "range": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/SecRange"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Recording seconds."
+          },
+          "run_again": {
+            "default": null,
+            "description": "Skip the cache.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "clip"
+        ],
+        "type": "object"
+      },
+      "kind": "command",
+      "name": "analyze_music"
+    },
+    {
+      "description": "Music review: set up or check the local analysis worker.\n\nNo args: report `{\"ready\",\"missing\":[…],\"provider\"}`. Setting\npaths is user only (an agent is refused): `python` (the reviewed\nenvironment's executable), `sheet`/`mert` (model folders),\n`manifest` (trusted.json); `simulate`: true runs a simulated\nprovider whose results are labelled \"simulated\".\n\nExample: `{\"cmd\":\"set_music_worker\",\"args\":{}}`",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "manifest": {
+            "default": null,
+            "description": "trusted.json.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "mert": {
+            "default": null,
+            "description": "Model folder.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "python": {
+            "default": null,
+            "description": "Python executable.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "sheet": {
+            "default": null,
+            "description": "Model folder.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "simulate": {
+            "default": null,
+            "description": "Simulated provider.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "kind": "command",
+      "name": "set_music_worker"
+    },
+    {
       "description": "Turn a beatboxed take into a drum pattern: a local onset\ndetector + classifier labels each hit kick, snare or hat, the\nhits map onto the kit's pads and quantize to 16th steps,\nlanding as a NEW alternative in the track's slot — the\nprevious pattern stays on the stack.\n\n`track`: id of a kit track (a kit-sampler instrument — make\none with `add_track` preset `\"starter_kit\"`). A synth, slicer\nor audio track errors and lists the kit track ids.\n\nPass exactly one of `audio` or `record_bars` (sending both or\nneither errors saying which to pass):\n- `audio`: an audio id from `get_context` → `project.audio`\n  whose take is transcribed (the source file is never\n  modified). Synchronous: returns `{\"pattern_id\":\"<id>\",\n  \"hits\":<n>,\"labeler\":\"<which labeler ran>\"}`.\n- `record_bars`: a BACKGROUND job — record this many bars\n  (1–16) from the input while the transport rolls from the\n  playhead at the project tempo (beatbox along to the song).\n  The call returns at once with `{\"job_id\":\"capture-<n>\",\n  \"bars\":<n>}` — poll `job_status {\"job_id\":\"capture-<n>\"}`\n  until `state` is not `\"running\"` (it reports `bars_done` of\n  `bars_total` as the take rolls), then read\n  `result.pattern_id` (plus `result.hits`/`result.labeler`) —\n  or `error` when it failed. `cancel_job` or the `stop`\n  transport command ends the take early and lands nothing.\n  When the take ends the transport goes back the way it was:\n  stopped at the take's start tick when it was not already\n  playing, left rolling when it was. Needs the audio engine —\n  a document-only host answers `engine_required` and suggests\n  `audio` instead. If nobody polls, the take still finishes\n  (and lands or fails) at the next command or `job_status`\n  call.\n\nHits land as one-step notes on the kit's kick/snare/hat pads —\nmatched by sample name (`kit:kick`, `kit:snare`,\n`kit:hat_closed`, …); a kit missing a needed pad errors and\nlists its pads. The result is the new active alternative in\nthe slot of the track's earliest clip — a track with no clip\ngets a slot and a clip at tick 0. The landing is ONE undo step\n(\"Beatbox to pattern\"). Served by the host (the app or\n`rdaw-headless`) — a document-only core answers\n`engine_required`.\n\nExample: `{\"cmd\":\"beatbox_to_pattern\",\"args\":{\"track\":\"t3f9k1\",\"audio\":\"a4f2c1\"}}`",
       "input_schema": {
         "additionalProperties": false,
@@ -16283,6 +17697,172 @@
       },
       "kind": "query",
       "name": "job_status"
+    },
+    {
+      "description": "Music review: what an audio clip's opened analysis says. Read only.\n\nNever runs a model, never edits. Compact summary first (key,\ntempo, meter, counts, source), then predicted vs accepted\n(corrected) chords and sections and one page of notes in the\nrange, with project ticks; `bars` lists the downbeats in the\nrange (use them for \"the first two bars\"). Times: recording seconds.\n`lane`: notes lane, `\"vocal\"` (default) or `\"instrumental\"`.\n`cursor`: from `next_cursor`; 100 notes per page.\n\nExample: `{\"query\":\"get_musical_context\",\"args\":{\"clip\":\"c1\",\"range\":{\"start_sec\":30,\"end_sec\":35}}}`",
+      "input_schema": {
+        "$defs": {
+          "SecRange": {
+            "description": "A range in seconds for `analyze_audio`'s `range` arg:\n`[start_sec, end_sec)` into the analyzed material — the file for an\naudio id, the clip's played region for a clip id. `end_sec` must be\n> `start_sec`, both ≥ 0.",
+            "properties": {
+              "end_sec": {
+                "description": "End in seconds (exclusive), > `start_sec`.",
+                "format": "double",
+                "type": "number"
+              },
+              "start_sec": {
+                "description": "Start in seconds (inclusive), ≥ 0.",
+                "format": "double",
+                "type": "number"
+              }
+            },
+            "required": [
+              "start_sec",
+              "end_sec"
+            ],
+            "type": "object"
+          },
+          "TickRange": {
+            "description": "A tick range for [`Command::Show`]'s `range` arg: `[start, end)` on\nthe timeline (PPQ 960, 4/4: 1 bar = 3840); `end` must be > `start`.",
+            "properties": {
+              "end": {
+                "description": "Tick after the last visible one (exclusive), > `start`.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "start": {
+                "description": "First visible tick (inclusive), ≥ 0.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "start",
+              "end"
+            ],
+            "type": "object"
+          }
+        },
+        "additionalProperties": false,
+        "properties": {
+          "clip": {
+            "description": "Audio clip id with an opened analysis.",
+            "type": "string"
+          },
+          "cursor": {
+            "default": null,
+            "description": "Note page cursor.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "lane": {
+            "default": null,
+            "description": "vocal or instrumental.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "range": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/SecRange"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Recording seconds (default: the whole analysis)."
+          }
+        },
+        "required": [
+          "clip"
+        ],
+        "type": "object"
+      },
+      "kind": "query",
+      "name": "get_musical_context"
+    },
+    {
+      "description": "Music review: where the person's corrections differ from the\nprediction (chords and sections), with lock status. Read only.\n\nExample: `{\"query\":\"compare_music\",\"args\":{\"clip\":\"c1\",\"range\":{\"start_sec\":30.5,\"end_sec\":35.5}}}`",
+      "input_schema": {
+        "$defs": {
+          "SecRange": {
+            "description": "A range in seconds for `analyze_audio`'s `range` arg:\n`[start_sec, end_sec)` into the analyzed material — the file for an\naudio id, the clip's played region for a clip id. `end_sec` must be\n> `start_sec`, both ≥ 0.",
+            "properties": {
+              "end_sec": {
+                "description": "End in seconds (exclusive), > `start_sec`.",
+                "format": "double",
+                "type": "number"
+              },
+              "start_sec": {
+                "description": "Start in seconds (inclusive), ≥ 0.",
+                "format": "double",
+                "type": "number"
+              }
+            },
+            "required": [
+              "start_sec",
+              "end_sec"
+            ],
+            "type": "object"
+          },
+          "TickRange": {
+            "description": "A tick range for [`Command::Show`]'s `range` arg: `[start, end)` on\nthe timeline (PPQ 960, 4/4: 1 bar = 3840); `end` must be > `start`.",
+            "properties": {
+              "end": {
+                "description": "Tick after the last visible one (exclusive), > `start`.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "start": {
+                "description": "First visible tick (inclusive), ≥ 0.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "start",
+              "end"
+            ],
+            "type": "object"
+          }
+        },
+        "additionalProperties": false,
+        "properties": {
+          "clip": {
+            "description": "Audio clip id with an opened analysis.",
+            "type": "string"
+          },
+          "range": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/SecRange"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Recording seconds (default: the whole analysis)."
+          }
+        },
+        "required": [
+          "clip"
+        ],
+        "type": "object"
+      },
+      "kind": "query",
+      "name": "compare_music"
     },
     {
       "description": "Who is in the multiplayer session right now, plus each peer's\nlive presence and what the remote peers just edited.\n\nReturns `{\"peers\":[{\"peer\":\"<node id>\",\"name\":\"<display\nname>\"|null,\"doc_peer\":<u64>|null,\"connected\":true|false,\n\"presence\":{view,target,selection,playing,agent_busy,name,\ndoc_peer}|null}],\"recent_edits\":[{\"seq\":<u64>,\"peer\":\"<node\nid>\"|null,\"doc_peer\":<u64>,\"agent\":bool,\"entities\":[\"<entity\nid>\",…]}],\"display_name\":\"<your display name>\"|null,\n\"hosting\":bool,\"joined\":bool,\"following\":\"<peer id>\"|null}` —\n`hosting:true` after `create_invite`, `joined:true` after\n`join`; both false means this node is offline (no session).\n`following` is the `follow_peer` target. `display_name` is YOUR\n`set_display_name` value (null when unset — reported whether or\nnot a session is live); each peer row's `name` is that peer's\nown `set_display_name` value as carried by its presence (null\nwhen unset or not yet seen).\n\n`presence` is ephemeral (never in the document): the peer's\nfocused `show` view + target, its selected entity ids, whether\nit is playing, whether an agent `begin_tx` group is open, its\ndisplay name, and its `doc_peer` — the peer's Loro doc peer id\nas decimal text (also the row's `doc_peer` string; null until\nthe peer's presence carries it). A peer listed with\n`connected:false` is still finishing its join handshake, OR is\na peer with no direct link whose presence the host relayed\n(peers link only the host — the star topology — but still see\nevery other peer this way; such a peer shows\n`connected:false` with `presence` set). Peer entries are iroh\nnode ids — the sync channel; the human label is the `name`\nfield.\n\n`recent_edits` is the last ≤32 remote-edit bursts, oldest\nfirst: `seq` grows monotonically within the session, `peer` is\nthe node whose presence `doc_peer` matches (null when no row\nclaims it), `doc_peer` the authoring Loro peer id as decimal\ntext (a string — u64 ids overflow JSON numbers), `agent`\nwhether the commits carried an `agent:` origin (\"Sam's agent\"\nvs \"Sam\"), and `entities` the entity ids the burst created,\nedited or moved (deduped, ≤64). Attribute a row to a person by\nmatching `doc_peer` to a peer row's `doc_peer`. Cleared on\nnew/open/join/leave. Served by the host (the app or\n`rdaw-headless`) — a document-only core answers\n`engine_required`.\n\nExample: `{\"query\":\"list_peers\",\"args\":{}}`",

@@ -71,6 +71,15 @@ const NEXT_STEP: Record<string, string> = {
   calibration_no_onset:
     "No click was heard — clap louder near the mic, or type the offset in the field instead.",
   bad_tag: "Try again.",
+  no_analysis: "Open a saved analysis or click Analyze selection first.",
+  recording_mismatch:
+    "That analysis was made from a different recording — pick the one made from this clip's file.",
+  invalid_analysis: "That file isn't a saved analysis — pick its normalized.json.",
+  worker_not_ready: "Click Set up in Music review first.",
+  worker_failed: "Check Music review → Set up, then try again.",
+  worker_oom: "The graphics card ran out of memory — analyze a shorter range.",
+  model_unverified:
+    "The model files don't match the reviewed ones — check the folders and trusted.json in Set up.",
   unknown_tool: "Try again; if it keeps failing, restart the app.",
 };
 

@@ -5477,3 +5477,163 @@ button[aria-pressed="true"] {
   color: var(--accent);
   opacity: 1;
 }
+
+/* Music review dock row (experiment). */
+.mr-row {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  padding: var(--space-1) var(--space-2);
+  border-top: 1px solid var(--border);
+  font-size: var(--text-sm);
+  color: var(--text-secondary);
+}
+.mr-head,
+.mr-facts,
+.mr-modes {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+.mr-head strong {
+  color: var(--text-primary);
+}
+.mr-modes {
+  gap: var(--space-1);
+}
+.mr-modes button[aria-pressed="true"] {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 1px var(--accent-glow);
+  color: var(--accent);
+}
+.mr-close {
+  margin-left: auto;
+}
+.mr-tag {
+  padding: 0 var(--space-1);
+  border-radius: var(--radius-1);
+  background: var(--accent-ai-dim);
+  color: var(--accent-ai-bright);
+  font-size: var(--text-xs);
+}
+.mr-hint {
+  color: var(--text-muted);
+}
+.mr-ghost {
+  width: 100%;
+  height: 48px;
+  background: var(--accent-dim);
+  border-radius: var(--radius-1);
+}
+.mr-note {
+  fill: var(--accent);
+}
+.mr-note-inst {
+  fill: var(--accent-ai-bright);
+}
+.mr-strip {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.mr-lane {
+  position: relative;
+  height: 16px;
+  overflow: hidden;
+}
+.mr-section,
+.mr-chord {
+  position: absolute;
+  top: 0;
+  height: 16px;
+  padding: 0 var(--space-1);
+  overflow: hidden;
+  white-space: nowrap;
+  font-size: var(--text-xs);
+  line-height: 16px;
+}
+.mr-section,
+.mr-chord {
+  border-top: none;
+  border-right: none;
+  border-bottom: none;
+  border-radius: 0;
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
+}
+.mr-section:focus-visible,
+.mr-chord:focus-visible,
+.mr-picked {
+  outline: 1px solid var(--accent);
+  outline-offset: -1px;
+}
+.mr-corrected {
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+}
+.mr-edit {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-1) 0;
+  font-size: var(--text-xs);
+}
+.mr-edit-row {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+}
+.mr-edit input[type="number"] {
+  width: 72px;
+}
+.mr-proposal {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  color: var(--accent-ai-bright);
+}
+.mr-section {
+  border-left: 1px solid var(--accent-ai-bright);
+  color: var(--accent-ai-bright);
+}
+.mr-chord {
+  border-left: 1px solid var(--border-strong);
+  color: var(--text-primary);
+}
+.mr-bar {
+  position: absolute;
+  top: 0;
+  width: 4px;
+  height: 16px;
+  margin-left: -2px;
+  padding: 0;
+  border: none;
+  border-radius: 0;
+  background: var(--border-strong);
+  cursor: pointer;
+}
+.mr-bar:hover,
+.mr-bar:focus-visible {
+  background: var(--accent);
+}
+.mr-inspect {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  padding: var(--space-2);
+  border-left: 2px solid var(--accent-ai-bright);
+  font-size: var(--text-xs);
+}
+.mr-inspect p {
+  margin: 0;
+}
+.mr-inspect pre {
+  max-height: 240px;
+  overflow: auto;
+  font-size: var(--text-xs);
+}
+.mr-warn {
+  color: var(--text-secondary);
+}
