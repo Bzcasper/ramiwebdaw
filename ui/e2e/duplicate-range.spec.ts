@@ -68,7 +68,7 @@ test("first-time user: drag loop over bars 1–2 and duplicate loop range to bar
   const ticksPerPx = Number(await playlist.getAttribute("data-ticks-per-px"));
   expect(ticksPerPx).toBeGreaterThan(0);
 
-  // Drag the ruler over bars 1–2 (ticks 0 .. 2 * TICKS_PER_BAR).
+  // Shift+drag the ruler over bars 1–2 (ticks 0 .. 2 * TICKS_PER_BAR).
   const ruler = page.getByTestId("playlist-ruler");
   const box = await ruler.boundingBox();
   expect(box).not.toBeNull();
@@ -77,9 +77,11 @@ test("first-time user: drag loop over bars 1–2 and duplicate loop range to bar
   const y = box!.y + box!.height / 2;
 
   await page.mouse.move(xStart, y);
+  await page.keyboard.down("Shift");
   await page.mouse.down();
   await page.mouse.move(xEnd, y, { steps: 6 });
   await page.mouse.up();
+  await page.keyboard.up("Shift");
 
   // Wait for the loop region and the visible "Duplicate loop range" button.
   await expect(page.getByTestId("playlist-loop")).toBeVisible();

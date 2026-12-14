@@ -126,7 +126,7 @@ describe("playlist view", () => {
     ).toHaveLength(0);
   });
 
-  it("dragging the ruler previews the loop and dispatches exactly one set_loop on release, snapped", async () => {
+  it("Shift+dragging the ruler previews the loop and dispatches exactly one set_loop on release, snapped", async () => {
     const transport = new FakeTransport();
     await seedTrack(transport);
     const { getByTestId, queryByTestId } = await renderPlaylist(transport);
@@ -137,7 +137,7 @@ describe("playlist view", () => {
       );
 
     const ruler = getByTestId("playlist-ruler");
-    fireEvent.mouseDown(ruler, { clientX: 0, button: 0 });
+    fireEvent.mouseDown(ruler, { clientX: 0, button: 0, shiftKey: true });
     fireEvent.mouseMove(window, { clientX: 100 });
     // Local preview shows the snapped region; nothing committed yet.
     expect(loops()).toHaveLength(0);
@@ -162,6 +162,39 @@ describe("playlist view", () => {
       ),
     );
     expect(queryByTestId("playlist-error")).toBeNull();
+  });
+
+  it("a plain ruler drag never makes a loop; right-click on the loop removes it", async () => {
+    const transport = new FakeTransport();
+    await seedTrack(transport);
+    const { getByTestId, queryByTestId } = await renderPlaylist(transport);
+    const spy = vi.spyOn(transport, "dispatch");
+    const loops = () =>
+      spy.mock.calls
+        .map(([c]) => c as { cmd?: string; args?: unknown })
+        .filter((c) => c.cmd === "set_loop");
+
+    const ruler = getByTestId("playlist-ruler");
+    fireEvent.mouseDown(ruler, { clientX: 0, button: 0 });
+    fireEvent.mouseMove(window, { clientX: 200 });
+    fireEvent.mouseUp(window, { clientX: 200 });
+    expect(loops()).toHaveLength(0);
+    expect(queryByTestId("playlist-loop")).toBeNull();
+
+    fireEvent.mouseDown(ruler, { clientX: 0, button: 0, shiftKey: true });
+    fireEvent.mouseMove(window, { clientX: 200 });
+    fireEvent.mouseUp(window, { clientX: 200 });
+    await waitFor(() =>
+      expect(getByTestId("playlist-loop").hasAttribute("data-preview")).toBe(false),
+    );
+
+    // Outside the loop (it ends at 7680 ticks = 192 px): nothing.
+    fireEvent.contextMenu(ruler, { clientX: 300 });
+    expect(loops()).toHaveLength(1);
+    // Inside: one clear, and the loop is gone at once.
+    fireEvent.contextMenu(ruler, { clientX: 50 });
+    expect(loops()[1]).toEqual({ cmd: "set_loop", args: { clear: true } });
+    expect(queryByTestId("playlist-loop")).toBeNull();
   });
 
   it("F5 focuses the playlist via show {view:'playlist'}", async () => {

@@ -296,7 +296,7 @@ describe("ExportPanel", () => {
     }) as HTMLInputElement;
     expect(loop.disabled).toBe(true);
     expect(screen.getByTestId("export-loop-hint").textContent).toBe(
-      "Set a loop on the ruler first",
+      "Shift+drag on the ruler to set a loop first",
     );
   });
 });
