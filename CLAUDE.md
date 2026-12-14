@@ -18,7 +18,8 @@ Read before working: `docs/product.md` (what), `docs/architecture.md` (how), `do
 
 ## Workflow
 - Work on the current milestone in `docs/milestones.md`, in order.
-- **Checks only before a push** (Rami, 2026-12-05): commits and merges into the local `main` need no `scripts/check.sh`, not even `--fast`. Run just the tests you're touching while working. The full `scripts/check.sh` (with Playwright, ~10 min) plus any touched Playwright spec runs once, before pushing to GitHub (skip it when the push only touches assets or markdown/HTML). Add tests with every feature (offline render for sound, Playwright for UI stories written as first-time-user stories).
+- **Checks only before a push** (Rami, 2026-12-05): commits and merges into the local `main` need no `scripts/check.sh`, not even `--fast`. Run just the tests you're touching while working. The full `scripts/check.sh` (with Playwright, ~10 min) plus any touched Playwright spec runs once, before pushing to GitHub (skip it when the push only touches assets or markdown/HTML).
+- **Hacker mode** (Rami, 2026-12-14): build first, test later. 1) Build the feature (compiles, no new tests yet). 2) Rami tries it by hand (`scripts/try.sh` → http://localhost:5173 in his Windows browser; UI edits hot-reload, Rust edits need a restart) and we iterate. 3) When Rami says "lock it in", add the tests for the version he liked (offline render for sound, Playwright for UI stories written as first-time-user stories). 4) The full check runs before the push. Nothing is pushed without its tests: hacker mode moves tests later, it never skips them.
 - Regenerate `ui/src/gen/` after changing commands (`rdaw-headless --dump-schema`). Never hand-edit it.
 - Changing the architecture? Log it under "Deviations" in `docs/architecture.md`.
 - **Real-LLM evals (`evals/`) cost quota/money: never run them without Rami's explicit OK** (state calls × model first).
