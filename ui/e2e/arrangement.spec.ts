@@ -268,16 +268,18 @@ test("arrangement 8 bars 2 patterns 1 wav 2 sections", async ({ page }) => {
     );
 
     // Sections through the UI: "+ Section" covers the loop region, so
-    // drag the ruler to [0, 4 bars) → + Section → "Intro", then
+    // Shift+drag the ruler to [0, 4 bars) → + Section → "Intro", then
     // [4 bars, 8 bars) → + Section → "Drop".
     const ruler = page.getByTestId("playlist-ruler");
     const rulerBox = (await ruler.boundingBox())!;
     const dragRuler = async (fromTick: number, toTick: number) => {
       const y = rulerBox.y + rulerBox.height / 2;
       await page.mouse.move(rulerBox.x + px(fromTick), y);
+      await page.keyboard.down("Shift");
       await page.mouse.down();
       await page.mouse.move(rulerBox.x + px(toTick), y, { steps: 8 });
       await page.mouse.up();
+      await page.keyboard.up("Shift");
       // "+ Section" reads the UI mirror's loop: wait until the loop
       // element shows the new range before clicking it.
       await expect

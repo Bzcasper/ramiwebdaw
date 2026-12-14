@@ -335,7 +335,7 @@ export default function ExportPanel(props: {
                 title={
                   hasLoop()
                     ? "Render only the loop region set on the ruler."
-                    : "Set a loop on the ruler first"
+                    : "Shift+drag on the ruler to set a loop first"
                 }
               >
                 <input
@@ -350,7 +350,7 @@ export default function ExportPanel(props: {
             </div>
             <Show when={!hasLoop()}>
               <p class="share-hint" data-testid="export-loop-hint">
-                Set a loop on the ruler first
+                Shift+drag on the ruler to set a loop first
               </p>
             </Show>
           </div>

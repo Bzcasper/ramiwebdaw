@@ -19,7 +19,7 @@
  * Ctrl+Shift+D copies the active alternative via `add_alternative`,
  * and Shift+D rolls a seeded variation via `dice` at the popover's
  * strength slider setting.
- * Dragging on the ruler previews the loop region and commits ONE
+ * Shift+dragging on the ruler previews the loop region and commits ONE
  * `set_loop` on release; the energy lane under the ruler draws the
  * project's 0–1 curve and commits ONE `set_energy_points` on release
  * (docs/product.md §6.14). Double-clicking an empty lane spot places a
@@ -2357,13 +2357,85 @@ export default function Playlist(props: {
     }
   };
 
-  // Ruler click → seek; ruler drag → one set_loop on release. The preview lives in `drag`
-  // (local signal) and shows through the same loop element.
+  // A released ruler gesture stays on screen until the mirror shows it: dropping the
+  // preview on release re-rendered the stale mirror for one round-trip, so the
+  // playhead/loop bounced back before landing. Timeout = failure fallback.
+  const makeHold = () => {
+    let gen = 0;
+    return {
+      cancel: () => void gen++,
+      hold: (landed: () => boolean, drop: () => void) => {
+        const g = ++gen;
+        const t0 = performance.now();
+        const tick = () => {
+          if (g !== gen) return;
+          if (landed() || performance.now() - t0 > 1500) drop();
+          else requestAnimationFrame(tick);
+        };
+        requestAnimationFrame(tick);
+      },
+    };
+  };
+  const playheadHold = makeHold();
+  const loopHold = makeHold();
+  const [loopHidden, setLoopHidden] = createSignal(false);
+  const seekHeld = (t: number) => {
+    if (!props.seek) return;
+    setPlayheadScrub(t);
+    props.seek(t);
+    // shortcut: while playing the playhead runs on, so "landed" = within half a beat.
+    playheadHold.hold(
+      () => Math.abs((props.playhead?.() ?? t) - t) <= 480,
+      () => setPlayheadScrub(null),
+    );
+  };
+  // A click: seek to the start of the snap cell under the pointer.
+  const seekSnapped = (t: number) => {
+    const g = snap() === "off" ? 1 : SNAP_TICKS[snap() as Exclude<SnapMode, "off">];
+    seekHeld(Math.floor(t / g) * g);
+  };
+  const loopMatches = (start: number, end: number) => {
+    const l = loopRegion();
+    return l !== null && l.start === start && l.end === end;
+  };
+  const clearLoop = () => {
+    loopHold.cancel();
+    setDrag(null);
+    setLoopHidden(true);
+    run({ cmd: "set_loop", args: { clear: true } });
+    loopHold.hold(
+      () => loopRegion() === null,
+      () => setLoopHidden(false),
+    );
+  };
+
+  // Ruler click → seek; plain drag → scrub; Shift+drag → one set_loop on release
+  // (Rami, 2026-12-14: a plain drag kept making loops by accident). The loop preview
+  // lives in `drag` (local signal) and shows through the same loop element.
   const onRulerDown = (e: MouseEvent) => {
     if (e.button !== 0) return;
     e.preventDefault();
     const el = e.currentTarget as HTMLElement;
     const a = tickAt(el, e.clientX);
+    if (!e.shiftKey) {
+      playheadHold.cancel();
+      let moved = false;
+      const move = (ev: MouseEvent) => {
+        moved = true;
+        setPlayheadScrub(tickAt(el, ev.clientX));
+      };
+      const up = (ev: MouseEvent) => {
+        window.removeEventListener("mousemove", move);
+        window.removeEventListener("mouseup", up);
+        if (moved) seekHeld(tickAt(el, ev.clientX));
+        else seekSnapped(a);
+      };
+      window.addEventListener("mousemove", move);
+      window.addEventListener("mouseup", up);
+      return;
+    }
+    loopHold.cancel();
+    setLoopHidden(false);
     setDrag({ a, b: a });
     const move = (ev: MouseEvent) => {
       setDrag({ a, b: tickAt(el, ev.clientX) });
@@ -2372,16 +2444,15 @@ export default function Playlist(props: {
       window.removeEventListener("mousemove", move);
       window.removeEventListener("mouseup", up);
       const b = tickAt(el, ev.clientX);
-      setDrag(null);
       const start = snapTick(Math.min(a, b));
       const end = snapTick(Math.max(a, b));
       if (end > start) {
+        setDrag({ a: start, b: end });
         run({ cmd: "set_loop", args: { start, end } });
+        loopHold.hold(() => loopMatches(start, end), () => setDrag(null));
       } else {
-        // A click: seek to the start of the snap cell under the pointer.
-        const g =
-          snap() === "off" ? 1 : SNAP_TICKS[snap() as Exclude<SnapMode, "off">];
-        props.seek?.(Math.floor(a / g) * g);
+        setDrag(null);
+        seekSnapped(a);
       }
     };
     window.addEventListener("mousemove", move);
@@ -2394,6 +2465,7 @@ export default function Playlist(props: {
     if (e.button !== 0 || !rulerEl) return;
     e.preventDefault();
     e.stopPropagation();
+    playheadHold.cancel();
     const el = rulerEl;
     setPlayheadScrub(tickAt(el, e.clientX));
     const move = (ev: MouseEvent) => {
@@ -2402,9 +2474,7 @@ export default function Playlist(props: {
     const up = (ev: MouseEvent) => {
       window.removeEventListener("mousemove", move);
       window.removeEventListener("mouseup", up);
-      const t = tickAt(el, ev.clientX);
-      setPlayheadScrub(null);
-      props.seek?.(t);
+      seekHeld(tickAt(el, ev.clientX));
     };
     window.addEventListener("mousemove", move);
     window.addEventListener("mouseup", up);
@@ -2419,6 +2489,7 @@ export default function Playlist(props: {
       const end = snapTick(Math.max(d.a, d.b));
       return end > start ? { start, end } : null;
     }
+    if (loopHidden()) return null;
     const loop = loopRegion();
     return loop !== null &&
       typeof loop.start === "number" &&
@@ -3450,8 +3521,14 @@ export default function Playlist(props: {
               class="pl-ruler"
               ref={rulerEl}
               data-testid="playlist-ruler"
-              title="Bar ruler — click to move the playhead (Stop returns there), drag to set the loop region, or drag the playhead handle to scrub."
+              title="Bar ruler — click to move the playhead (Stop returns there), drag to scrub, Shift+drag to set the loop region, right-click the loop to remove it."
               onMouseDown={onRulerDown}
+              onContextMenu={(e) => {
+                e.preventDefault();
+                const loop = loopShown();
+                const t = tickAt(e.currentTarget as HTMLElement, e.clientX);
+                if (loop && t >= loop.start && t < loop.end) clearLoop();
+              }}
             >
               <For each={barIndexes()}>
                 {(bar) => (
@@ -3473,7 +3550,7 @@ export default function Playlist(props: {
                     left: px(loopShown()!.start),
                     width: px(loopShown()!.end - loopShown()!.start),
                   }}
-                  title="Transport loop region."
+                  title="Loop region — right-click to remove it."
                 />
               </Show>
             </div>

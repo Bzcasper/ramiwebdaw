@@ -119,7 +119,7 @@ Consequences:
 - **Pattern clips** reference a pattern. Editing a pattern updates every clip that uses it. "Make unique" forks it. If a clip is longer than its pattern, the pattern loops (this is "loop track").
 - **Audio clips** reference an audio file in the project.
 - Move, resize (trim), split, duplicate, delete, mute clips. Snap to bar/beat/step/off.
-- Transport loop region (drag on the ruler) + metronome. **Click the ruler to move the playhead**; a playhead line spans the timeline. **Stop returns the playhead to where Play began**, so play → stop → play repeats the same passage.
+- Transport loop region (Shift+drag on the ruler; right-click it to remove) + metronome. **Click the ruler to move the playhead**; a playhead line spans the timeline. **Stop returns the playhead to where Play began**, so play → stop → play repeats the same passage.
 - **Click a track header to select the track:** the header is highlighted and the Instrument panel, Steps and Piano show that track.
 - Add/remove/reorder/rename/recolor tracks.
 - **Sections:** named ranges on the ruler (Intro, Verse, Hook, Bridge, Outro, or custom). Click a section to loop it.

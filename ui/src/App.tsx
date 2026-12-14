@@ -953,7 +953,7 @@ export default function App(props: { transport?: Transport }) {
             type="button"
             aria-label="Loop"
             aria-pressed={loopRegion() !== null}
-            title="Loop (on/off). Turning it on with no loop set loops one bar; drag on the Playlist ruler to set the range."
+            title="Loop (on/off). Turning it on with no loop set loops one bar; Shift+drag on the Playlist ruler to set the range, right-click it to remove it."
             class="icon-btn"
             onClick={toggleLoop}
           >

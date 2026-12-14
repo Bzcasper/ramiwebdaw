@@ -1,5 +1,6 @@
 import { execSync } from "node:child_process";
 import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { defineConfig } from "vite";
 import solid from "vite-plugin-solid";
 
@@ -28,4 +29,18 @@ export default defineConfig({
       transformIndexHtml: (html) => html.replace("%BUILD_INFO%", buildInfo),
     },
   ],
+  // Use lucide's compiled ESM build so Vite can pre-bundle it: its "solid" source
+  // export is ~2100 dev requests, and a page reload then fails in Chrome
+  // (ERR_INSUFFICIENT_RESOURCES) before the app mounts.
+  resolve: {
+    alias: [
+      {
+        find: /^lucide-solid$/,
+        replacement: fileURLToPath(
+          new URL("node_modules/lucide-solid/dist/esm/lucide-solid.mjs", import.meta.url),
+        ),
+      },
+    ],
+  },
+  optimizeDeps: { include: ["lucide-solid"] },
 });
