@@ -284,7 +284,9 @@ describe("CLI agents (Claude Code / Codex on this computer)", () => {
     fireEvent.change(select, { target: { value: "cli:claude" } });
     await waitFor(() => expect(getByTestId("agent-cli-note").textContent).toContain("your own subscription"));
     expect(queryByTestId("agent-key-state")).toBeNull();
-    expect((getByTestId("agent-model") as HTMLInputElement).value).toBe("sonnet");
+    const model = getByTestId("agent-model") as HTMLSelectElement;
+    expect(model.value).toBe("sonnet");
+    expect([...model.options].map((o) => o.value)).toContain("claude-opus-5-6");
     expect((getByTestId("agent-effort") as HTMLSelectElement).value).toBe("");
     fireEvent.change(getByTestId("agent-effort"), { target: { value: "high" } });
 

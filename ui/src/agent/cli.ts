@@ -35,9 +35,21 @@ export interface CliRunner {
 /** Provider-picker ids are `cli:<agent>`. */
 export const CLI_PREFIX = "cli:";
 
-/** Picker defaults per agent: Claude takes aliases; Codex uses its own default. */
+/** Picker defaults per agent: Claude's aliases follow its newest models, full ids pin one; Codex uses its own default. */
 export const CLI_MODELS: Record<string, { models: string[]; defaultModel?: string }> = {
-  claude: { models: ["sonnet", "opus", "haiku"], defaultModel: "sonnet" },
+  claude: {
+    models: [
+      "sonnet",
+      "opus",
+      "haiku",
+      "fable",
+      "claude-sonnet-5-6",
+      "claude-opus-5-6",
+      "claude-haiku-5-5",
+      "claude-fable-5-2",
+    ],
+    defaultModel: "sonnet",
+  },
   codex: { models: [] },
 };
 

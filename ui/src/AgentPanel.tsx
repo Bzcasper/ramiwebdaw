@@ -176,8 +176,6 @@ export default function AgentPanel(props: {
     needsBaseUrl: false,
     suggestedModels: a.models ?? CLI_MODELS[a.id]?.models ?? [],
     defaultModel: a.defaultModel ?? CLI_MODELS[a.id]?.defaultModel,
-    // A list the CLI gave us is a real dropdown; otherwise type any id.
-    freeModel: a.models === undefined,
   });
   const providers = (): ProviderInfo[] => {
     const s = scripted();
