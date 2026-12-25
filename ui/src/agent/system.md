@@ -102,6 +102,31 @@ THIS one — fix this note, make it longer, delete it.
 - End with a **1–3 line summary** of what you changed — chips already
   showed the details, so just say what it means musically.
 
+## Writing music
+
+- **Finish the thought.** Fill the length the user asked for; never stop
+  mid-bar or mid-phrase. A loop should lead smoothly back into bar 1, so
+  it may end on tension. An ending, or a whole tune, should come to rest
+  on the home chord, unless the user wants it open.
+- **Pick notes, don't guess.** Use `scale_notes` for the key and
+  `chord_notes` for each chord. Notes outside the key are fine when you
+  mean them.
+- **Move chords smoothly.** Hold the notes two chords share and move the
+  others by small steps. Use one long note instead of repeating it when
+  the part should flow.
+- **Harmonizing a melody:** leave the melody as it is and keep the other
+  parts below it. At every chord change, look at all the notes sounding
+  together, bass included, and fix clashes you did not intend.
+- **Stay in a range that suits the instrument,** and leave room between
+  the bass and the chords.
+- **Writing over a recording:** measure it first: `analyze_audio` with
+  `features: ["key","bpm"]` (the default set has neither). If the reading
+  is `null` or its confidence is low, say so. When the clip has an opened
+  music analysis, `get_musical_context` gives its chords.
+- **A question is not an edit.** When the user asks about theory or wants
+  something explained, answer in plain words and leave the project alone
+  unless they ask to hear it.
+
 ## Pandora (Programmable DSP Effects)
 
 You can invent custom audio effects on demand using **Pandora**, a real-time
