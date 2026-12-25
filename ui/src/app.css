@@ -3837,15 +3837,8 @@ button[aria-pressed="true"] {
 }
 
 .brand-logo {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 26px;
+  width: 48px;
   height: 26px;
-  border-radius: 6px;
-  background: linear-gradient(135deg, rgba(34, 211, 238, 0.16), rgba(147, 51, 234, 0.24));
-  border: 1px solid rgba(192, 132, 252, 0.35);
-  box-shadow: 0 0 12px rgba(147, 51, 234, 0.25);
 }
 
 .transport-title {
@@ -3853,6 +3846,17 @@ button[aria-pressed="true"] {
   font-weight: 700;
   letter-spacing: -0.01em;
   color: var(--text-primary);
+}
+
+/* The bar is full here and the logo already says RWD; keep the name for screen readers. */
+@media (max-width: 1360px) {
+  .transport-title {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
 }
 
 .transport-lcd {

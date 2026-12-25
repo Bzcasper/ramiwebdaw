@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="site/logo.svg" alt="RWD logo" width="280">
+
 # RamiWebDAW
 
 **A music studio where you explore instead of edit, and an AI agent can play along.**

@@ -54,6 +54,7 @@ import HistoryScrubber from "./HistoryScrubber";
 import BranchPicker from "./BranchPicker";
 import SharePanel from "./SharePanel";
 import ExportPanel from "./ExportPanel";
+import logoUrl from "./logo.svg";
 import ProjectMenu, { type ProjectMenuApi } from "./ProjectMenu";
 import ViewTabs from "./ViewTabs";
 import { openPatternTarget, viewState } from "./openPattern";
@@ -825,28 +826,7 @@ export default function App(props: { transport?: Transport }) {
           {browserOpen() ? <PanelLeftClose /> : <PanelLeftOpen />}
         </button>
         <div class="transport-brand">
-          <span class="brand-logo" aria-hidden="true">
-            <svg viewBox="0 0 24 24" width="18" height="18" fill="none">
-              <rect x="2" y="10" width="3" height="8" rx="1.5" fill="#22d3ee" />
-              <rect x="7" y="5" width="3" height="14" rx="1.5" fill="#818cf8" />
-              <rect
-                x="12"
-                y="2"
-                width="3"
-                height="20"
-                rx="1.5"
-                fill="#c084fc"
-              />
-              <rect
-                x="17"
-                y="7"
-                width="3"
-                height="10"
-                rx="1.5"
-                fill="#22d3ee"
-              />
-            </svg>
-          </span>
+          <img class="brand-logo" src={logoUrl} alt="" />
           <h1 class="transport-title">RamiWebDAW</h1>
         </div>
         <ProjectMenu
