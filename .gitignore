@@ -12,3 +12,4 @@ ui/qa-*.log
 AGENTS.local.md
 CLAUDE.local.md
 .epoptes/bin/notify.local.sh
+.vercel
