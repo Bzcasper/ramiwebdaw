@@ -60,6 +60,8 @@ export interface RunTurnOptions {
   maxToolCalls?: number;
   /** Tool definitions; defaults to the generated `gen/tools.json`. */
   toolsJson?: ToolsJson;
+  /** Offer only the core beat-making tools (local models). */
+  compactTools?: boolean;
   /**
    * Whether the model can see image content — drives `view_spectrogram`
    * (PNG image part vs. a note to use `analyze_audio`).
@@ -150,6 +152,25 @@ const stripMediaToolOutputs = (history: ModelMessage[]): ModelMessage[] =>
     return { ...m, content };
   });
 
+/** Small local models can't take the whole tool list (~40k tokens). */
+const COMPACT_TOOLS = new Set(
+  ("set_tempo set_key undo add_track remove_track create_pattern add_notes remove_notes " +
+    "toggle_step set_pattern_length add_pattern_clip move_clips duplicate_clips delete_clips " +
+    "set_instrument list_instruments_and_presets set_track_volume set_track_pan add_effect " +
+    "set_effect_param play stop get_context get_track get_pattern get_transport describe_tool").split(" "),
+);
+
+const COMPACT_NOTE = `
+
+## Drum beats
+Only the tools listed are available. 1 bar = 3840 ticks, 1 beat = 960. Steps:
+1. get_track to read the kick and snare pad MIDI keys.
+2. create_pattern with length_ticks = bars x 3840 (4 bars = 15360).
+3. ONE add_notes call containing EVERY hit of EVERY bar. For a plain 4-bar kick and snare beat pass all 16 of these notes (swap in the real pad keys if not 36 and 38):
+[{"key":36,"start":0,"len":240},{"key":38,"start":960,"len":240},{"key":36,"start":1920,"len":240},{"key":38,"start":2880,"len":240},{"key":36,"start":3840,"len":240},{"key":38,"start":4800,"len":240},{"key":36,"start":5760,"len":240},{"key":38,"start":6720,"len":240},{"key":36,"start":7680,"len":240},{"key":38,"start":8640,"len":240},{"key":36,"start":9600,"len":240},{"key":38,"start":10560,"len":240},{"key":36,"start":11520,"len":240},{"key":38,"start":12480,"len":240},{"key":36,"start":13440,"len":240},{"key":38,"start":14400,"len":240}]
+4. add_pattern_clip at start 0.
+Never claim hits you did not add.`;
+
 export async function runTurn(
   options: RunTurnOptions,
 ): Promise<ModelMessage[]> {
@@ -165,6 +186,7 @@ export async function runTurn(
     toolsJson = toolsJsonData as ToolsJson,
     vision = false,
     audioInput = false,
+    compactTools = false,
   } = options;
 
   // 1. Context injection is shared with the CLI adapter.
@@ -213,7 +235,10 @@ export async function runTurn(
   //    past the cap; stopWhen ends the loop between steps.
   const pending = new Set<Promise<unknown>>();
   let toolCalls = 0;
-  const tools = buildTools(toolsJson, transport, {
+  const offered = compactTools
+    ? { ...toolsJson, tools: toolsJson.tools.filter((t) => COMPACT_TOOLS.has(t.name)) }
+    : toolsJson;
+  const tools = buildTools(offered, transport, {
     vision,
     audioInput,
     refuse: () =>
@@ -231,7 +256,7 @@ export async function runTurn(
   let stopped = signal?.aborted === true;
   const result = streamText({
     model,
-    system,
+    system: compactTools ? system + COMPACT_NOTE : system,
     messages,
     tools,
     abortSignal: signal,

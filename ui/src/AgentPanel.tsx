@@ -445,6 +445,7 @@ export default function AgentPanel(props: {
           prompt: text,
           signal: ac.signal,
           onEvent,
+          compactTools: i?.needsBaseUrl === true,
           vision: i?.vision?.(visionModelId) ?? false,
           audioInput: i?.audioInput?.(visionModelId) ?? false,
         });
